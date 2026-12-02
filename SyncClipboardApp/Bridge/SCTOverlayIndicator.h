@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 触发一次轻柔的同步完成脉冲闪烁
 - (void)pulseSyncFlash NS_SWIFT_NAME(pulseSyncFlash());
 
+/// 主动同步当前屏幕方向并刷新悬浮圆点位置（供前后台切换与场景旋转回调调用）
+- (void)refreshOrientation NS_SWIFT_NAME(refreshOrientation());
+
 @end
 
 NS_ASSUME_NONNULL_END

@@ -3,6 +3,25 @@ import UIKit
 import WidgetKit
 import Combine
 
+enum LivePullOutcome: String, Equatable {
+    case updated = "已同步"
+    case unchanged = "无变化"
+    case empty = "远端为空"
+    case skipped = "已跳过"
+    case error = "拉取报错"
+}
+
+struct LivePullRecord: Identifiable, Equatable {
+    let id: UUID = UUID()
+    let sequence: Int
+    let timestamp: TimeInterval
+    let isManual: Bool
+    let outcome: LivePullOutcome
+    let contentSummary: String
+    let detail: String?
+    let errorMessage: String?
+}
+
 @MainActor
 final class SyncEngine: ObservableObject {
     static let shared = SyncEngine()
@@ -10,11 +29,15 @@ final class SyncEngine: ObservableObject {
     @Published var config: SyncConfig
     @Published private(set) var status: RuntimeStatusSnapshot
     @Published private(set) var isTestingConnection: Bool = false
+    @Published private(set) var isPullingNow: Bool = false
+    @Published private(set) var latestPullRecord: LivePullRecord?
+    @Published private(set) var livePullHistory: [LivePullRecord] = []
 
     private var webDavClient: WebDavClient
     private var pollTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
     private var isSyncingNow: Bool = false
+    private var pullSequenceCounter: Int = 0
 
     /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环
     private var lastSyncedIdentityKey: String = ""
@@ -326,64 +349,134 @@ final class SyncEngine: ObservableObject {
 
     func pullFromRemoteNow(manual: Bool = true) async {
         guard config.isConfigured else {
+            let msg = "请先填写合法的 WebDAV 地址"
+            recordLivePull(manual: manual, outcome: .error, summary: "配置未完成", detail: nil, errorMessage: msg)
             if manual {
-                markSyncError("请先填写合法的 WebDAV 地址")
+                markSyncError(msg)
             }
             return
         }
         if isSyncingNow { return }
         isSyncingNow = true
-        defer { isSyncingNow = false }
+        isPullingNow = true
+        defer {
+            isSyncingNow = false
+            isPullingNow = false
+        }
 
         do {
             let dto = try await webDavClient.getProfileDto()
             // 空剪贴板忽略
             if dto.type == .text && dto.text.isEmpty && !dto.hasData {
-                if status.connectionState != "运行中" && config.syncEnabled {
-                    status.connectionState = "运行中"
-                    status.lastErrorMessage = nil
-                    SCTOverlayIndicator.shared().setWarningState(false)
-                    persistStatus(reloadWidget: false)
-                }
+                recoverConnectionStateIfNeeded(reloadWidget: false)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .empty,
+                    summary: "远端剪贴板为空",
+                    detail: "SyncClipboard.json 无有效内容",
+                    errorMessage: nil
+                )
                 return
             }
 
             let remoteIdentity = dto.identityKey
             if !manual && remoteIdentity == lastSyncedIdentityKey {
-                if status.connectionState == "连接异常" {
-                    status.connectionState = "运行中"
-                    status.lastErrorMessage = nil
-                    SCTOverlayIndicator.shared().setWarningState(false)
-                    persistStatus(reloadWidget: true)
-                }
+                recoverConnectionStateIfNeeded(reloadWidget: true)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .unchanged,
+                    summary: Self.describeRemoteDto(dto),
+                    detail: Self.hashShortDetail(dto.hash),
+                    errorMessage: nil
+                )
                 return
             }
 
             // 检查是否已与当前本机剪贴板内容相同（避免应用首次启动时把已有内容重复刷写）
             if !manual && isAlreadyMatchingLocalPasteboard(dto) {
                 lastSyncedIdentityKey = remoteIdentity
+                recoverConnectionStateIfNeeded(reloadWidget: true)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .unchanged,
+                    summary: Self.describeRemoteDto(dto),
+                    detail: "与本机剪贴板一致 · \(Self.hashShortDetail(dto.hash))",
+                    errorMessage: nil
+                )
                 return
             }
 
             if dto.type == .text {
-                guard config.syncText || manual else { return }
-                try await applyRemoteTextProfile(dto, remoteIdentity: remoteIdentity)
+                guard config.syncText || manual else {
+                    recoverConnectionStateIfNeeded(reloadWidget: false)
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: "已关闭文本自动同步",
+                        errorMessage: nil
+                    )
+                    return
+                }
+                let applied = try await applyRemoteTextProfile(dto, remoteIdentity: remoteIdentity)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .updated,
+                    summary: applied.summary,
+                    detail: "已写入本机剪贴板 · SHA256 \(applied.hash.prefix(12))",
+                    errorMessage: nil
+                )
             } else if dto.effectiveIsImage {
-                guard config.syncImage || manual else { return }
-                try await applyRemoteImageProfile(dto, remoteIdentity: remoteIdentity)
+                guard config.syncImage || manual else {
+                    recoverConnectionStateIfNeeded(reloadWidget: false)
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: "已关闭图片自动同步",
+                        errorMessage: nil
+                    )
+                    return
+                }
+                let applied = try await applyRemoteImageProfile(dto, remoteIdentity: remoteIdentity)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .updated,
+                    summary: applied.summary,
+                    detail: "已写入本机剪贴板 · SHA256 \(applied.hash.prefix(12))",
+                    errorMessage: nil
+                )
             } else {
                 // 非文本/图片类型（如 PC 端复制的压缩包或普通非图片文件），记录识别但不覆盖剪贴板
                 lastSyncedIdentityKey = remoteIdentity
+                recoverConnectionStateIfNeeded(reloadWidget: false)
+                let skippedSummary = "远端为 \(dto.type.rawValue) 类型 (\(dto.text))"
+                recordLivePull(
+                    manual: manual,
+                    outcome: .skipped,
+                    summary: skippedSummary,
+                    detail: "当前仅同步文本与图片",
+                    errorMessage: nil
+                )
                 if manual {
                     appendLog(direction: "• 系统", summary: "远端当前为 \(dto.type.rawValue) 文件 (\(dto.text))，已跳过")
                 }
             }
         } catch {
-            markSyncError("轮询拉取失败：\(error.localizedDescription)")
+            let errText = error.localizedDescription
+            recordLivePull(
+                manual: manual,
+                outcome: .error,
+                summary: "拉取异常",
+                detail: nil,
+                errorMessage: errText
+            )
+            markSyncError("轮询拉取失败：\(errText)")
         }
     }
 
-    private func applyRemoteTextProfile(_ dto: ProfileDto, remoteIdentity: String) async throws {
+    @discardableResult
+    private func applyRemoteTextProfile(_ dto: ProfileDto, remoteIdentity: String) async throws -> (summary: String, hash: String) {
         let finalText: String
         let verifiedHash: String
 
@@ -411,9 +504,11 @@ final class SyncEngine: ObservableObject {
 
         let snippet = Self.makeSummary(fromText: finalText)
         markSyncSuccess(direction: "↓ 下载", summary: snippet, hash: verifiedHash, isUpload: false)
+        return (snippet, verifiedHash)
     }
 
-    private func applyRemoteImageProfile(_ dto: ProfileDto, remoteIdentity: String) async throws {
+    @discardableResult
+    private func applyRemoteImageProfile(_ dto: ProfileDto, remoteIdentity: String) async throws -> (summary: String, hash: String) {
         guard let dataName = dto.dataName, !dataName.isEmpty else {
             throw WebDavError.emptyData
         }
@@ -442,7 +537,9 @@ final class SyncEngine: ObservableObject {
 
         lastSyncedIdentityKey = remoteIdentity
         let sizeKB = String(format: "%.1f KB", Double(imgData.count) / 1024.0)
-        markSyncSuccess(direction: "↓ 下载", summary: "[图片] \(dataName) (\(sizeKB))", hash: actualProfileHash, isUpload: false)
+        let summary = "[图片] \(dataName) (\(sizeKB))"
+        markSyncSuccess(direction: "↓ 下载", summary: summary, hash: actualProfileHash, isUpload: false)
+        return (summary, actualProfileHash)
     }
 
     private func isAlreadyMatchingLocalPasteboard(_ dto: ProfileDto) -> Bool {
@@ -488,6 +585,69 @@ final class SyncEngine: ObservableObject {
     func clearLogs() {
         status.recentLogs.removeAll()
         persistStatus(reloadWidget: false)
+    }
+
+    func clearLivePullHistory() {
+        livePullHistory.removeAll()
+        latestPullRecord = nil
+    }
+
+    private func recoverConnectionStateIfNeeded(reloadWidget: Bool) {
+        let targetState = config.syncEnabled ? "运行中" : "已暂停"
+        if status.connectionState != targetState || status.lastErrorMessage != nil {
+            status.connectionState = targetState
+            status.lastErrorMessage = nil
+            SCTOverlayIndicator.shared().setWarningState(false)
+            persistStatus(reloadWidget: reloadWidget)
+        }
+    }
+
+    private func recordLivePull(
+        manual: Bool,
+        outcome: LivePullOutcome,
+        summary: String,
+        detail: String?,
+        errorMessage: String?
+    ) {
+        pullSequenceCounter += 1
+        let record = LivePullRecord(
+            sequence: pullSequenceCounter,
+            timestamp: Date().timeIntervalSince1970,
+            isManual: manual,
+            outcome: outcome,
+            contentSummary: summary,
+            detail: detail,
+            errorMessage: errorMessage
+        )
+        latestPullRecord = record
+        livePullHistory.insert(record, at: 0)
+        if livePullHistory.count > 20 {
+            livePullHistory = Array(livePullHistory.prefix(20))
+        }
+    }
+
+    private static func describeRemoteDto(_ dto: ProfileDto) -> String {
+        if dto.type == .text {
+            if dto.hasData, let dataName = dto.dataName, !dataName.isEmpty {
+                let preview = makeSummary(fromText: dto.text)
+                return preview.isEmpty ? "[长文本] \(dataName)" : "[长文本] \(preview)"
+            }
+            return "[文本] \(makeSummary(fromText: dto.text))"
+        }
+        if dto.effectiveIsImage {
+            let name = dto.dataName ?? (dto.text.isEmpty ? "Image" : dto.text)
+            if let size = dto.size, size > 0 {
+                let sizeKB = String(format: "%.1f KB", Double(size) / 1024.0)
+                return "[图片] \(name) (\(sizeKB))"
+            }
+            return "[图片] \(name)"
+        }
+        return "[\(dto.type.rawValue)] \(dto.text)"
+    }
+
+    private static func hashShortDetail(_ hash: String) -> String? {
+        guard !hash.isEmpty else { return nil }
+        return "SHA256: \(hash.prefix(12))"
     }
 
     private func markSyncSuccess(direction: String, summary: String, hash: String, isUpload: Bool) {

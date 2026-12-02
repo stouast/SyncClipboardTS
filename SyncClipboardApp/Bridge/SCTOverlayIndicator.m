@@ -1,4 +1,5 @@
 #import "SCTOverlayIndicator.h"
+#import <QuartzCore/QuartzCore.h>
 #include <objc/runtime.h>
 #include <objc/message.h>
 #include <dlfcn.h>
@@ -20,6 +21,7 @@
 @protocol SCTFBSOrientationObserverProtocol <NSObject>
 - (void)setHandler:(void (^)(id<SCTFBSOrientationUpdateProtocol> update))handler;
 - (void)activeInterfaceOrientationWithCompletion:(void (^)(UIInterfaceOrientation orientation))completion;
+- (UIInterfaceOrientation)activeInterfaceOrientation;
 - (void)invalidate;
 @end
 
@@ -73,21 +75,6 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
 @interface SCTPassthroughRootViewController : UIViewController
 @end
 
-@implementation SCTPassthroughRootViewController
-- (void)loadView {
-    UIView *v = [[UIView alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    v.backgroundColor = [UIColor clearColor];
-    v.userInteractionEnabled = NO;
-    self.view = v;
-}
-- (BOOL)_canShowWhileLocked {
-    return YES;
-}
-- (BOOL)shouldAutorotate {
-    return NO;
-}
-@end
-
 @interface SCTOverlayIndicator () {
     int _lockNotifyToken;
 }
@@ -105,6 +92,42 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
 @property (nonatomic, assign) BOOL isWarning;
 @property (nonatomic, assign) BOOL isScreenLocked;
 @property (nonatomic, assign) UIInterfaceOrientation currentOrientation;
+
+- (void)handleOverlayLayoutChanged;
+@end
+
+@implementation SCTPassthroughRootViewController
+- (void)loadView {
+    UIScreen *screen = [UIScreen mainScreen];
+    CGRect bounds = [screen respondsToSelector:@selector(_referenceBounds)] ? [screen _referenceBounds] : screen.bounds;
+    if (CGRectIsEmpty(bounds)) {
+        bounds = screen.bounds;
+    }
+    UIView *v = [[UIView alloc] initWithFrame:bounds];
+    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    v.backgroundColor = [UIColor clearColor];
+    v.userInteractionEnabled = NO;
+    self.view = v;
+}
+- (BOOL)_canShowWhileLocked {
+    return YES;
+}
+- (BOOL)shouldAutorotate {
+    return NO;
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskPortrait;
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [[SCTOverlayIndicator sharedIndicator] handleOverlayLayoutChanged];
+}
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [[SCTOverlayIndicator sharedIndicator] handleOverlayLayoutChanged];
+    }];
+}
 @end
 
 @implementation SCTOverlayIndicator
@@ -131,8 +154,21 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
         _currentOrientation = UIInterfaceOrientationPortrait;
         [self setupLockStateObserver];
         [self setupSystemOrientationObserver];
+        [self setupForegroundOrientationNotifications];
+        _currentOrientation = [self resolveCurrentOrientation];
     }
     return self;
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if (_lockNotifyToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_lockNotifyToken);
+        _lockNotifyToken = NOTIFY_TOKEN_INVALID;
+    }
+    if ([self.orientationObserver respondsToSelector:@selector(invalidate)]) {
+        [self.orientationObserver invalidate];
+    }
 }
 
 - (void)setupLockStateObserver {
@@ -143,6 +179,94 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
         weakSelf.isScreenLocked = (state != 0);
         [weakSelf refreshVisibilityAndAnimation];
     });
+}
+
+- (UIInterfaceOrientation)activeForegroundSceneOrientation {
+    if ([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) {
+        return UIInterfaceOrientationUnknown;
+    }
+    if (@available(iOS 13.0, *)) {
+        UIInterfaceOrientation anySceneOri = UIInterfaceOrientationUnknown;
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            UIInterfaceOrientation ori = ws.interfaceOrientation;
+            if (ori == UIInterfaceOrientationUnknown) continue;
+            if (ws.activationState == UISceneActivationStateForegroundActive) {
+                return ori;
+            }
+            if (anySceneOri == UIInterfaceOrientationUnknown) {
+                anySceneOri = ori;
+            }
+        }
+        if (anySceneOri != UIInterfaceOrientationUnknown) {
+            return anySceneOri;
+        }
+    }
+    return UIInterfaceOrientationUnknown;
+}
+
+- (UIInterfaceOrientation)resolveCurrentOrientation {
+    // 1. 前台时优先使用当前活跃 UIWindowScene 的真实界面方向（同步、零延迟）
+    UIInterfaceOrientation sceneOri = [self activeForegroundSceneOrientation];
+    if (sceneOri != UIInterfaceOrientationUnknown) {
+        return sceneOri;
+    }
+
+    // 2. 后台或 Scene 尚未激活时，尝试同步查询 FBSOrientationObserver
+    if (self.orientationObserver && [self.orientationObserver respondsToSelector:@selector(activeInterfaceOrientation)]) {
+        UIInterfaceOrientation fbsOri = [(id<SCTFBSOrientationObserverProtocol>)self.orientationObserver activeInterfaceOrientation];
+        if (fbsOri != UIInterfaceOrientationUnknown) {
+            return fbsOri;
+        }
+    }
+
+    // 3. 回退到最近一次观测到的有效方向
+    if (self.currentOrientation != UIInterfaceOrientationUnknown) {
+        return self.currentOrientation;
+    }
+    return UIInterfaceOrientationPortrait;
+}
+
+- (void)setupForegroundOrientationNotifications {
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserver:self selector:@selector(handleOrientationOrSceneNotification:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(handleOrientationOrSceneNotification:) name:UIDeviceOrientationDidChangeNotification object:nil];
+    if (@available(iOS 13.0, *)) {
+        [nc addObserver:self selector:@selector(handleOrientationOrSceneNotification:) name:UISceneDidActivateNotification object:nil];
+    }
+}
+
+- (void)refreshOrientation {
+    dispatch_block_t work = ^{
+        UIInterfaceOrientation resolved = [self resolveCurrentOrientation];
+        if (resolved != UIInterfaceOrientationUnknown && resolved != self.currentOrientation) {
+            self.currentOrientation = resolved;
+            [self updateDotFrameAnimated:YES];
+        } else {
+            [self updateDotFrameAnimated:NO];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)handleOrientationOrSceneNotification:(NSNotification *)note {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshOrientation];
+    });
+}
+
+- (void)handleOverlayLayoutChanged {
+    if (!self.overlayWindow || !self.dotView) return;
+    UIInterfaceOrientation resolved = [self resolveCurrentOrientation];
+    if (resolved != UIInterfaceOrientationUnknown) {
+        self.currentOrientation = resolved;
+    }
+    [self updateDotFrameAnimated:NO];
 }
 
 - (void)setupSystemOrientationObserver {
@@ -157,9 +281,11 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
                     UIInterfaceOrientation ori = [update orientation];
                     if (ori != UIInterfaceOrientationUnknown) {
                         dispatch_async(dispatch_get_main_queue(), ^{
-                            if (weakSelf.currentOrientation != ori) {
-                                weakSelf.currentOrientation = ori;
-                                [weakSelf updateDotFrameAnimated:YES];
+                            __strong typeof(weakSelf) strongSelf = weakSelf;
+                            if (!strongSelf) return;
+                            if (strongSelf.currentOrientation != ori) {
+                                strongSelf.currentOrientation = ori;
+                                [strongSelf updateDotFrameAnimated:YES];
                             }
                         });
                     }
@@ -168,12 +294,17 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
         }
         if ([obs respondsToSelector:@selector(activeInterfaceOrientationWithCompletion:)]) {
             [obs activeInterfaceOrientationWithCompletion:^(UIInterfaceOrientation orientation) {
-                if (orientation != UIInterfaceOrientationUnknown) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        weakSelf.currentOrientation = orientation;
-                        [weakSelf updateDotFrameAnimated:NO];
-                    });
-                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (!strongSelf) return;
+                    // 前台优先以 UIWindowScene.interfaceOrientation 为准，避免启动初期异步回调覆盖真实前台方向
+                    UIInterfaceOrientation sceneOri = [strongSelf activeForegroundSceneOrientation];
+                    UIInterfaceOrientation target = (sceneOri != UIInterfaceOrientationUnknown) ? sceneOri : orientation;
+                    if (target != UIInterfaceOrientationUnknown && strongSelf.currentOrientation != target) {
+                        strongSelf.currentOrientation = target;
+                        [strongSelf updateDotFrameAnimated:NO];
+                    }
+                });
             }];
         }
         self.orientationObserver = obs;
@@ -213,9 +344,15 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
     dot.layer.shadowRadius = 4.5;
     dot.layer.shadowOpacity = 0.75;
 
-    [win.rootViewController.view addSubview:dot];
+    // 直接挂在 overlayWindow 上，保证 dotView.superview 与 overlayWindow.bounds 完全同坐标系
+    [win addSubview:dot];
     self.overlayWindow = win;
     self.dotView = dot;
+
+    UIInterfaceOrientation resolved = [self resolveCurrentOrientation];
+    if (resolved != UIInterfaceOrientationUnknown) {
+        self.currentOrientation = resolved;
+    }
 
     [self applyDotAppearance];
     [self updateDotFrameAnimated:NO];
@@ -246,6 +383,10 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
         }
 
         [self ensureOverlayWindowCreated];
+        UIInterfaceOrientation resolved = [self resolveCurrentOrientation];
+        if (resolved != UIInterfaceOrientationUnknown) {
+            self.currentOrientation = resolved;
+        }
         [self applyDotAppearance];
         [self updateDotFrameAnimated:NO];
         [self refreshVisibilityAndAnimation];
@@ -297,14 +438,31 @@ static Class SCTGetOrCreatePassthroughRootWindowClass(void) {
     CGRect winBounds = self.overlayWindow.bounds;
     CGFloat W = winBounds.size.width;
     CGFloat H = winBounds.size.height;
+    if (W <= 0 || H <= 0) return;
+
     CGFloat d = self.diameter;
     CGFloat r = d / 2.0;
     CGFloat dx = self.offsetX;
     CGFloat dy = self.offsetY;
 
+    // 判断 overlayWindow 当前是否处于未旋转的物理参考坐标系
+    UIScreen *screen = self.overlayWindow.screen ?: [UIScreen mainScreen];
+    BOOL hasRefBounds = [screen respondsToSelector:@selector(_referenceBounds)];
+    CGRect refBounds = hasRefBounds ? [screen _referenceBounds] : CGRectZero;
+    BOOL isIdentityTransform = CGAffineTransformIsIdentity(self.overlayWindow.transform) &&
+                               CATransform3DIsIdentity(self.overlayWindow.layer.transform);
+    BOOL isWindowInFixedRefSpace = NO;
+    if (hasRefBounds && !CGRectIsEmpty(refBounds)) {
+        BOOL matchesRefSize = (fabs(W - refBounds.size.width) < 1.0 &&
+                               fabs(H - refBounds.size.height) < 1.0);
+        isWindowInFixedRefSpace = isIdentityTransform && matchesRefSize;
+    } else {
+        isWindowInFixedRefSpace = isIdentityTransform && (W <= H);
+    }
+
     CGPoint center = CGPointMake(dx + r, H - dy - r);
 
-    if (self.followOrientation) {
+    if (self.followOrientation && isWindowInFixedRefSpace) {
         switch (self.currentOrientation) {
             case UIInterfaceOrientationPortraitUpsideDown:
                 center = CGPointMake(W - dx - r, dy + r);
