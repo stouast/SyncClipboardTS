@@ -1,0 +1,210 @@
+#import "SCTPasteboardMonitor.h"
+#include <notify.h>
+
+@implementation SCTClipboardPayload
+@end
+
+@interface SCTPasteboardMonitor () {
+    int _darwinNotifyToken;
+    BOOL _isMonitoring;
+}
+@property (nonatomic, copy, nullable) SCTPasteboardChangeHandler changeHandler;
+@property (nonatomic, assign) NSInteger lastObservedChangeCount;
+@property (nonatomic, assign) NSInteger lastSelfWrittenChangeCount;
+@property (nonatomic, assign) NSTimeInterval suppressUntilTimestamp;
+@property (nonatomic, strong, nullable) dispatch_source_t fallbackTimer;
+@end
+
+@implementation SCTPasteboardMonitor
+
++ (instancetype)sharedMonitor {
+    static SCTPasteboardMonitor *instance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[SCTPasteboardMonitor alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _darwinNotifyToken = NOTIFY_TOKEN_INVALID;
+        _lastObservedChangeCount = [UIPasteboard generalPasteboard].changeCount;
+        _lastSelfWrittenChangeCount = -1;
+        _suppressUntilTimestamp = 0;
+    }
+    return self;
+}
+
+- (void)startMonitoringWithHandler:(SCTPasteboardChangeHandler)handler {
+    self.changeHandler = handler;
+    if (_isMonitoring) {
+        return;
+    }
+    _isMonitoring = YES;
+    _lastObservedChangeCount = [UIPasteboard generalPasteboard].changeCount;
+
+    __weak typeof(self) weakSelf = self;
+
+    // 1. 订阅 iOS 系统剪贴板变更 Darwin 广播（零轮询开销，毫秒级触发）
+    notify_register_dispatch(
+        "com.apple.pasteboard.notify.changed",
+        &_darwinNotifyToken,
+        dispatch_get_main_queue(),
+        ^(int token) {
+            [weakSelf checkPasteboardIfNeeded];
+        }
+    );
+
+    // 2. 低频轻量检查整数 changeCount（不读取数据内容，仅防极少数不发广播的系统复制场景）
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, (uint64_t)(0.5 * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf checkPasteboardIfNeeded];
+    });
+    self.fallbackTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)stopMonitoring {
+    _isMonitoring = NO;
+    if (_darwinNotifyToken != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(_darwinNotifyToken);
+        _darwinNotifyToken = NOTIFY_TOKEN_INVALID;
+    }
+    if (self.fallbackTimer) {
+        dispatch_source_cancel(self.fallbackTimer);
+        self.fallbackTimer = nil;
+    }
+}
+
+- (void)checkPasteboardIfNeeded {
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    NSInteger currentCount = pb.changeCount;
+    if (currentCount == self.lastObservedChangeCount) {
+        return;
+    }
+    self.lastObservedChangeCount = currentCount;
+
+    // 过滤由本程序刚写入剪贴板引发的回环变更
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (currentCount == self.lastSelfWrittenChangeCount || now < self.suppressUntilTimestamp) {
+        return;
+    }
+
+    SCTClipboardPayload *payload = [self readCurrentPayload];
+    if (payload.kind != SCTClipboardItemKindEmpty && self.changeHandler) {
+        self.changeHandler(payload);
+    }
+}
+
+- (SCTClipboardPayload *)readCurrentPayload {
+    UIPasteboard *pb = [UIPasteboard generalPasteboard];
+    SCTClipboardPayload *payload = [[SCTClipboardPayload alloc] init];
+    payload.changeCount = pb.changeCount;
+    payload.kind = SCTClipboardItemKindEmpty;
+
+    // 判断首个剪贴板项的类型优先级（区分纯图片复制与带富文本的字符串复制）
+    NSDictionary<NSString *, id> *firstItem = pb.items.firstObject;
+    NSArray<NSString *> *keys = firstItem.allKeys ?: @[];
+
+    BOOL hasTextKey = NO;
+    BOOL hasImageKey = NO;
+    for (NSString *uti in keys) {
+        NSString *lower = uti.lowercaseString;
+        if ([lower containsString:@"utf8"] || [lower containsString:@"text"] || [lower containsString:@"string"] || [lower isEqualToString:@"public.url"]) {
+            hasTextKey = YES;
+        }
+        if ([lower containsString:@"png"] || [lower containsString:@"jpeg"] || [lower containsString:@"tiff"] || [lower containsString:@"image"] || [lower containsString:@"heic"] || [lower containsString:@"gif"] || [lower containsString:@"webp"]) {
+            hasImageKey = YES;
+        }
+    }
+
+    // 若包含图片且不含普通文本（例如截图、相册复制图片、网页右键复制图片），优先提取 PNG 数据
+    if ((hasImageKey && !hasTextKey) || (pb.hasImages && !pb.hasStrings)) {
+        NSData *pngData = [pb dataForPasteboardType:@"public.png"];
+        if (!pngData || pngData.length == 0) {
+            UIImage *img = pb.image;
+            if (img) {
+                pngData = UIImagePNGRepresentation(img);
+            }
+        }
+        if (pngData.length > 0) {
+            payload.kind = SCTClipboardItemKindImage;
+            payload.pngData = pngData;
+            return payload;
+        }
+    }
+
+    // 读取文本（兼容 URL 类型的剪贴板）
+    NSString *str = pb.string;
+    if ((!str || str.length == 0) && pb.hasURLs && pb.URL) {
+        str = pb.URL.absoluteString;
+    }
+    if (str.length > 0) {
+        payload.kind = SCTClipboardItemKindText;
+        payload.text = str;
+        return payload;
+    }
+
+    // 兜底：若文本为空但仍有图片（如富文本容器内仅有单张图片）
+    if (pb.hasImages) {
+        UIImage *img = pb.image;
+        NSData *pngData = img ? UIImagePNGRepresentation(img) : nil;
+        if (pngData.length > 0) {
+            payload.kind = SCTClipboardItemKindImage;
+            payload.pngData = pngData;
+            return payload;
+        }
+    }
+
+    return payload;
+}
+
+- (BOOL)writeTextSilently:(NSString *)text {
+    if (!text) return NO;
+    __block BOOL ok = NO;
+    void (^work)(void) = ^{
+        self.suppressUntilTimestamp = [[NSDate date] timeIntervalSince1970] + 0.9;
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        pb.string = text;
+        NSInteger afterCount = pb.changeCount;
+        self.lastSelfWrittenChangeCount = afterCount;
+        self.lastObservedChangeCount = afterCount;
+        ok = YES;
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return ok;
+}
+
+- (BOOL)writeImageDataSilently:(NSData *)imageData {
+    if (!imageData || imageData.length == 0) return NO;
+    UIImage *image = [UIImage imageWithData:imageData];
+    if (!image) return NO;
+
+    // 统一编码为标准 PNG 以确保粘贴兼容性
+    NSData *pngData = UIImagePNGRepresentation(image) ?: imageData;
+    __block BOOL ok = NO;
+    void (^work)(void) = ^{
+        self.suppressUntilTimestamp = [[NSDate date] timeIntervalSince1970] + 0.9;
+        UIPasteboard *pb = [UIPasteboard generalPasteboard];
+        [pb setData:pngData forPasteboardType:@"public.png"];
+        NSInteger afterCount = pb.changeCount;
+        self.lastSelfWrittenChangeCount = afterCount;
+        self.lastObservedChangeCount = afterCount;
+        ok = YES;
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return ok;
+}
+
+@end

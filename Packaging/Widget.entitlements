@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- WidgetKit 扩展必须处于沙盒内，否则 chronod 拒绝加载 -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+
+	<!-- 显式指定扩展容器标识，避免 TrollStore 证书身份导致扩展沙盒目录错配 -->
+	<key>com.apple.private.security.container-required</key>
+	<string>com.troll.syncclipboard.widget</string>
+
+	<!-- 与主程序完全一致的 App Group -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.troll.syncclipboard</string>
+	</array>
+
+	<!-- 允许桌面小组件在刷新 Timeline 或点击按钮时后台静默唤醒主程序 -->
+	<key>com.apple.frontboard.launchapplications</key>
+	<true/>
+	<key>com.apple.security.exception.mach-lookup.global-name</key>
+	<array>
+		<string>com.apple.frontboard.systemappservices</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,118 @@
+name: Build TrollStore TIPA
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-tipa:
+    name: Build iOS & iPadOS TrollStore Package
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Environment Info
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Install XcodeGen and ldid
+        run: |
+          brew install xcodegen ldid
+          which xcodegen
+          which ldid
+
+      - name: Generate AppIcon Assets
+        run: |
+          python3 Packaging/generate_icons.py
+
+      - name: Generate Xcode Project via XcodeGen
+        run: |
+          xcodegen generate
+
+      - name: Build Unsigned Archive (iPhone + iPad Universal)
+        run: |
+          set -eo pipefail
+          xcodebuild \
+            -project SyncClipboardTS.xcodeproj \
+            -scheme SyncClipboardTS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SyncClipboardTS.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            archive
+
+      - name: Sign Entitlements with ldid & Package .tipa / .ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="build/SyncClipboardTS.xcarchive/Products/Applications/SyncClipboardTS.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "::error::Archive 中未找到 SyncClipboardTS.app"
+            find build/SyncClipboardTS.xcarchive -maxdepth 4 -print
+            exit 1
+          fi
+
+          rm -rf Payload dist
+          mkdir -p Payload dist
+          cp -R "$APP_PATH" Payload/
+          xattr -cr Payload
+
+          # 1. 由内向外签名：先处理可能存在的内嵌 Frameworks
+          if [ -d "Payload/SyncClipboardTS.app/Frameworks" ]; then
+            find "Payload/SyncClipboardTS.app/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 \
+              | xargs -0 -I {} ldid -S "{}"
+          fi
+
+          # 2. 为桌面小组件扩展注入沙盒 + container-required + 静默后台唤醒权限
+          WIDGET_PATH="Payload/SyncClipboardTS.app/PlugIns/SyncClipboardWidget.appex"
+          if [ ! -d "$WIDGET_PATH" ]; then
+            echo "::error::未找到内嵌小组件 SyncClipboardWidget.appex"
+            exit 1
+          fi
+          ldid -S"Packaging/Widget.entitlements" "$WIDGET_PATH"
+
+          # 3. 为主程序注入静默剪贴板读写 + FBSystemShell 保活 + 全局悬浮呼吸绿点权限
+          ldid -S"Packaging/App.entitlements" "Payload/SyncClipboardTS.app"
+
+          # 4. 校验权限已成功写入 Mach-O 二进制
+          echo "=== Widget Entitlements ==="
+          ldid -e "$WIDGET_PATH/SyncClipboardWidget"
+          echo "=== Main App Entitlements ==="
+          ldid -e "Payload/SyncClipboardTS.app/SyncClipboardTS"
+
+          # 5. 打包 TrollStore 专用 .tipa 与通用 .ipa
+          zip -qry dist/SyncClipboardTS.ipa Payload
+          cp dist/SyncClipboardTS.ipa dist/SyncClipboardTS.tipa
+          ls -lh dist/
+
+      - name: Upload Artifacts (.tipa & .ipa)
+        uses: actions/upload-artifact@v4
+        with:
+          name: SyncClipboardTS-TrollStore
+          path: |
+            dist/SyncClipboardTS.tipa
+            dist/SyncClipboardTS.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SyncClipboardTS.tipa
+            dist/SyncClipboardTS.ipa
+          generate_release_notes: true

@@ -1,0 +1,69 @@
+name: SyncClipboardTS
+options:
+  bundleIdPrefix: com.troll
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_BITCODE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    AD_HOC_CODE_SIGNING_ALLOWED: NO
+
+targets:
+  SyncClipboardTS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: SyncClipboardApp
+        excludes:
+          - Info.plist
+          - SyncClipboardApp-Bridging-Header.h
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.troll.syncclipboard
+        PRODUCT_NAME: SyncClipboardTS
+        INFOPLIST_FILE: SyncClipboardApp/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: SyncClipboardApp/SyncClipboardApp-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CLANG_ENABLE_MODULES: YES
+    dependencies:
+      - target: SyncClipboardWidget
+        embed: true
+        codeSign: false
+      - sdk: UIKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: WidgetKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: CryptoKit.framework
+
+  SyncClipboardWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Shared
+      - path: SyncClipboardWidget
+        excludes:
+          - Info.plist
+          - SyncClipboardWidget-Bridging-Header.h
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.troll.syncclipboard.widget
+        PRODUCT_NAME: SyncClipboardWidget
+        INFOPLIST_FILE: SyncClipboardWidget/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: SyncClipboardWidget/SyncClipboardWidget-Bridging-Header.h
+        SKIP_INSTALL: YES
+        CLANG_ENABLE_MODULES: YES
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+      - sdk: AppIntents.framework
+        weak: true

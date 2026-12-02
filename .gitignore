@@ -1,0 +1,14 @@
+# Xcode & XcodeGen generated artifacts
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+Payload/
+dist/
+*.ipa
+*.tipa
+
+# macOS / Windows OS files
+.DS_Store
+Thumbs.db
