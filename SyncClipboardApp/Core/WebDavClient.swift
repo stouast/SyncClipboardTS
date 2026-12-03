@@ -75,14 +75,17 @@ final class WebDavClient {
         session.invalidateAndCancel()
     }
 
-    private func buildURL(segments: [String]) throws -> URL {
+    private func buildURL(segments: [String], trailingSlash: Bool = false) throws -> URL {
         guard !baseURL.isEmpty else { throw WebDavError.invalidURL }
         let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/\\?#"))
         let encodedPath = segments.map { seg in
             seg.addingPercentEncoding(withAllowedCharacters: allowed) ?? seg
         }.joined(separator: "/")
 
-        let full = encodedPath.isEmpty ? (baseURL + "/") : "\(baseURL)/\(encodedPath)"
+        var full = encodedPath.isEmpty ? (baseURL + "/") : "\(baseURL)/\(encodedPath)"
+        if trailingSlash && !full.hasSuffix("/") {
+            full += "/"
+        }
         guard let url = URL(string: full) else { throw WebDavError.invalidURL }
         return url
     }
@@ -255,5 +258,201 @@ final class WebDavClient {
             throw WebDavError.httpStatus(http.statusCode, "下载附件 \(pureName) 失败")
         }
         return data
+    }
+
+    /// 推送前清理远端 /file/ 目录下的旧临时附件（对齐 SyncClipboard WebDavAdapter.CleanupTempFilesAsync）
+    func cleanupRemoteTransferFiles(precise: Bool) async throws {
+        if precise {
+            try await cleanupRemoteTransferFilesPrecisely()
+            return
+        }
+
+        let fileDirURL = try buildURL(segments: [AppConstants.remoteFileFolder], trailingSlash: true)
+        do {
+            try await deleteResource(at: fileDirURL)
+            fileFolderEnsured = false
+            try await ensureRemoteFileDirectory(force: true)
+        } catch WebDavError.unauthorized {
+            throw WebDavError.unauthorized
+        } catch WebDavError.httpStatus {
+            // 部分 WebDAV 网盘拒绝直接 DELETE 整个文件夹（如 403/405/409），自动降级为列目录逐项删除
+            try await cleanupRemoteTransferFilesPrecisely()
+        }
+    }
+
+    /// 精细逐项清理 /file/ 目录下的子文件/子目录（不删除 /file 目录本身）
+    private func cleanupRemoteTransferFilesPrecisely() async throws {
+        let fileDirURL = try buildURL(segments: [AppConstants.remoteFileFolder], trailingSlash: true)
+
+        var listReq = makeRequest(url: fileDirURL, method: "PROPFIND", contentType: "application/xml; charset=utf-8")
+        listReq.setValue("1", forHTTPHeaderField: "Depth")
+        listReq.httpBody = Data("<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:prop><d:resourcetype/></d:prop></d:propfind>".utf8)
+
+        let (data, resp) = try await session.data(for: listReq)
+        guard let http = resp as? HTTPURLResponse else {
+            throw WebDavError.httpStatus(-1, "无效响应")
+        }
+        if http.statusCode == 401 { throw WebDavError.unauthorized }
+        if http.statusCode == 404 {
+            fileFolderEnsured = false
+            try await ensureRemoteFileDirectory(force: true)
+            return
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WebDavError.httpStatus(http.statusCode, "列举 /file 目录失败")
+        }
+
+        fileFolderEnsured = true
+        let hrefs = WebDavPropfindParser.parseHrefs(from: data)
+        var targetURLs: [URL] = []
+        var seen = Set<String>()
+
+        for href in hrefs {
+            guard let item = Self.extractSubItem(fromHref: href, fileDirURL: fileDirURL) else {
+                continue
+            }
+            if let itemURL = try? buildURL(segments: [AppConstants.remoteFileFolder] + item.segments, trailingSlash: item.isDirectory),
+               seen.insert(itemURL.absoluteString).inserted {
+                targetURLs.append(itemURL)
+            }
+        }
+
+        for targetURL in targetURLs {
+            do {
+                try await deleteResource(at: targetURL)
+            } catch WebDavError.unauthorized {
+                throw WebDavError.unauthorized
+            } catch {
+                // 对齐原版 CleanupTempFilesPreciselyAsync：忽略单个条目删除失败，继续清理其余项
+            }
+        }
+    }
+
+    private func deleteResource(at url: URL) async throws {
+        let req = makeRequest(url: url, method: "DELETE")
+        let (_, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw WebDavError.httpStatus(-1, "无效响应")
+        }
+        if http.statusCode == 401 {
+            throw WebDavError.unauthorized
+        }
+        if (200...299).contains(http.statusCode) || http.statusCode == 404 {
+            return
+        }
+        throw WebDavError.httpStatus(http.statusCode, "删除远端资源失败")
+    }
+
+    private static func trimSlashes(_ path: String) -> String {
+        var result = path
+        while result.hasPrefix("/") { result.removeFirst() }
+        while result.hasSuffix("/") { result.removeLast() }
+        return result
+    }
+
+    private static func extractSubItem(fromHref rawHref: String, fileDirURL: URL) -> (segments: [String], isDirectory: Bool)? {
+        let trimmed = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let decodedPath: String
+        if let fullURL = URL(string: trimmed), fullURL.scheme != nil {
+            decodedPath = fullURL.path
+        } else {
+            let pathOnly = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? trimmed
+            let noFragment = pathOnly.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? pathOnly
+            decodedPath = noFragment.removingPercentEncoding ?? noFragment
+        }
+
+        let isDirectory = decodedPath.hasSuffix("/")
+        let normalizedItem = trimSlashes(decodedPath)
+        let normalizedFileDir = trimSlashes(fileDirURL.path)
+
+        // 跳过 /file 目录本身以及上级路径
+        if normalizedItem.isEmpty || normalizedItem == normalizedFileDir {
+            return nil
+        }
+
+        let relativePath: String
+        if !normalizedFileDir.isEmpty && normalizedItem.hasPrefix(normalizedFileDir + "/") {
+            relativePath = String(normalizedItem.dropFirst(normalizedFileDir.count + 1))
+        } else if normalizedItem == AppConstants.remoteFileFolder {
+            return nil
+        } else if let range = normalizedItem.range(of: "/\(AppConstants.remoteFileFolder)/") {
+            relativePath = String(normalizedItem[range.upperBound...])
+        } else if normalizedItem.hasPrefix("\(AppConstants.remoteFileFolder)/") {
+            relativePath = String(normalizedItem.dropFirst(AppConstants.remoteFileFolder.count + 1))
+        } else {
+            return nil
+        }
+
+        let subSegments = relativePath.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        guard !subSegments.isEmpty else { return nil }
+        return (subSegments, isDirectory)
+    }
+}
+
+private final class WebDavPropfindParser: NSObject, XMLParserDelegate {
+    private var hrefs: [String] = []
+    private var inResponse = false
+    private var inHref = false
+    private var currentHrefBuffer = ""
+    private var currentHref: String?
+
+    static func parseHrefs(from data: Data) -> [String] {
+        guard !data.isEmpty else { return [] }
+        let delegate = WebDavPropfindParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        parser.parse()
+        return delegate.hrefs
+    }
+
+    private static func localName(of elementName: String) -> String {
+        if let last = elementName.split(separator: ":").last {
+            return last.lowercased()
+        }
+        return elementName.lowercased()
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        let name = Self.localName(of: elementName)
+        if name == "response" {
+            inResponse = true
+            currentHref = nil
+        } else if inResponse && currentHref == nil && name == "href" {
+            inHref = true
+            currentHrefBuffer = ""
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if inHref {
+            currentHrefBuffer += string
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let name = Self.localName(of: elementName)
+        if name == "href" && inHref {
+            inHref = false
+            currentHref = currentHrefBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        } else if name == "response" && inResponse {
+            if let href = currentHref, !href.isEmpty {
+                hrefs.append(href)
+            }
+            inResponse = false
+            currentHref = nil
+        }
     }
 }

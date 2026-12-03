@@ -238,6 +238,8 @@ final class SyncEngine: ObservableObject {
                 return
             }
 
+            try await cleanupPreviousRemoteFilesIfNeeded()
+
             let utf16Len = fullText.utf16.count
             let dto: ProfileDto
 
@@ -305,6 +307,8 @@ final class SyncEngine: ObservableObject {
                 return
             }
 
+            try await cleanupPreviousRemoteFilesIfNeeded()
+
             try await webDavClient.putTransferFile(fileName: fileName, data: pngData)
 
             let dto = ProfileDto(
@@ -324,6 +328,19 @@ final class SyncEngine: ObservableObject {
             markSyncSuccess(direction: "↑ 上传", summary: "[图片] \(fileName) (\(sizeKB))", hash: profileHash, isUpload: true)
         } catch {
             markSyncError("上传图片失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func cleanupPreviousRemoteFilesIfNeeded() async throws {
+        guard config.deletePreviousFilesOnPush else { return }
+        do {
+            try await webDavClient.cleanupRemoteTransferFiles(precise: config.preciseDelete)
+        } catch WebDavError.unauthorized {
+            throw WebDavError.unauthorized
+        } catch WebDavError.invalidURL {
+            throw WebDavError.invalidURL
+        } catch {
+            appendLog(direction: "• 系统", summary: "清理远端旧附件已跳过：\(error.localizedDescription)")
         }
     }
 

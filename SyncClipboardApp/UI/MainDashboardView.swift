@@ -515,6 +515,16 @@ struct MainDashboardView: View {
 
                 Divider()
 
+                Toggle("推送前自动清理远端旧附件 (/file)", isOn: liveConfigBinding(\.deletePreviousFilesOnPush))
+                if draftConfig.deletePreviousFilesOnPush {
+                    Toggle("精细逐个删除（兼容不支持删目录的网盘）", isOn: liveConfigBinding(\.preciseDelete))
+                }
+                Text("对齐原版 SyncClipboard 行为：每次推送新文本或图片前先清空远端 /file 目录，防止历史图片长期堆积膨胀；若网盘不允许直接删除目录，可开启精细逐个删除。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                Divider()
+
                 Toggle("开启静音混音辅助保活（极端杀后台兜底）", isOn: liveConfigBinding(\.enableSilentAudioBackup))
                 Text("提示：应用启动时已通过 ImmortalizerTS 同款 FBSystemShell 系统断言驻留后台。将「SyncClipboard TS」桌面小组件放到 iPad 主屏幕后，每次重启解锁加载桌面时小组件都会自动在后台无感唤醒本程序。")
                     .font(.caption)
