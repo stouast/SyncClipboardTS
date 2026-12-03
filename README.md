@@ -44,3 +44,20 @@
 3. **开启伪开机自启**：
    - 若长按桌面添加小组件时暂未看到 `SyncClipboard`，请打开 TrollStore -> `Settings` -> 点击 **`Reload Icon Cache`**（刷新图标与插件缓存）。
    - 将 **SyncClipboard 守护看板** 小组件添加到主屏幕即可完成闭环。
+
+---
+
+## 鸣谢
+
+本项目的实现离不开以下优秀的开源项目与工具链：
+
+- **[Jeric-X/SyncClipboard](https://github.com/Jeric-X/SyncClipboard)**（MIT License）：本项目严格兼容其云端 WebDAV 同步协议、`ProfileDto` 数据格式与双 SHA-256 哈希校验规范。
+- **[opa334/TrollStore](https://github.com/opa334/TrollStore)**（MIT License）：提供 iOS / iPadOS 免签持久化与系统级 Entitlements 运行环境。
+- **[sergealagon/ImmortalizerTS](https://github.com/sergealagon/ImmortalizerTS)**（GPL-3.0 License）：启发了本项目基于 `FBSystemShellInitialize` 注册 `runningboardd` 断言的后台常驻保活实现思路。
+- **[yonaskolb/XcodeGen](https://github.com/yonaskolb/XcodeGen)** 与 **[ProcursusTeam/ldid](https://github.com/ProcursusTeam/ldid)**：支持在 GitHub Actions 云端自动生成 Xcode 工程并注入 Mach-O 权限签名。
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
