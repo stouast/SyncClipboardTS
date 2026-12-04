@@ -580,6 +580,7 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
         [self layoutCardForCurrentOrientation];
 
         self.bannerWindow.hidden = NO;
+        self.bannerWindow.userInteractionEnabled = YES;
         self.isBannerVisible = YES;
 
         // 对齐 CopyLog 弹出动画：CGAffineTransformMakeTranslation(0, -105 - topY) -> spring(0.4s, damping 0.9, velocity 2.0)
@@ -619,6 +620,7 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
             return;
         }
         self.isBannerVisible = NO;
+        self.bannerWindow.userInteractionEnabled = NO;
         NSUInteger tokenAtDismiss = self.presentationToken;
 
         void (^hideCleanup)(void) = ^{
