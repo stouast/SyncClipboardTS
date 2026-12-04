@@ -161,7 +161,7 @@ struct ProfileDto: Codable, Equatable {
     var effectiveIsImage: Bool {
         if type == .image { return true }
         if type == .file, let name = dataName?.lowercased() {
-            let imageExts = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".heic"]
+            let imageExts = [".png", ".apng", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".heic"]
             return imageExts.contains { name.hasSuffix($0) }
         }
         return false

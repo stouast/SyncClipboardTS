@@ -1,5 +1,49 @@
 #import "SCTPasteboardMonitor.h"
+#import <ImageIO/ImageIO.h>
 #include <notify.h>
+
+static BOOL SCTDetectImageMetadata(NSData *data, NSString * _Nullable * _Nullable outUTI, NSUInteger * _Nullable outFrameCount) {
+    if (!data || data.length == 0) {
+        return NO;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+    if (!source) {
+        return NO;
+    }
+    size_t count = CGImageSourceGetCount(source);
+    if (count == 0) {
+        CFRelease(source);
+        return NO;
+    }
+    CFStringRef cfType = CGImageSourceGetType(source);
+    if (outUTI) {
+        *outUTI = cfType ? [(__bridge NSString *)cfType copy] : nil;
+    }
+    if (outFrameCount) {
+        *outFrameCount = (NSUInteger)count;
+    }
+    CFRelease(source);
+    return YES;
+}
+
+static BOOL SCTIsPassthroughPasteboardImageUTI(NSString * _Nullable uti) {
+    if (!uti || uti.length == 0) {
+        return NO;
+    }
+    static NSSet<NSString *> *supportedUTIs = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        supportedUTIs = [NSSet setWithObjects:
+                         @"public.png",
+                         @"com.compuserve.gif",
+                         @"public.jpeg",
+                         @"org.webmproject.webp",
+                         @"public.heic",
+                         @"public.tiff",
+                         nil];
+    });
+    return [supportedUTIs containsObject:uti.lowercaseString];
+}
 
 @implementation SCTClipboardPayload
 @end
@@ -148,18 +192,14 @@
         }
     }
 
-    // 若包含图片且不含普通文本（例如截图、相册复制图片、网页右键复制图片），优先提取 PNG 数据
+    // 若包含图片且不含普通文本（例如截图、相册复制图片、网页右键复制图片），优先保留原始动图/无损字节
     if ((hasImageKey && !hasTextKey) || (pb.hasImages && !pb.hasStrings)) {
-        NSData *pngData = [pb dataForPasteboardType:@"public.png"];
-        if (!pngData || pngData.length == 0) {
-            UIImage *img = pb.image;
-            if (img) {
-                pngData = UIImagePNGRepresentation(img);
-            }
-        }
-        if (pngData.length > 0) {
+        NSString *ext = nil;
+        NSData *imgData = [self extractBestImageDataFromPasteboard:pb outExtension:&ext];
+        if (imgData.length > 0) {
             payload.kind = SCTClipboardItemKindImage;
-            payload.pngData = pngData;
+            payload.pngData = imgData;
+            payload.imageFileExtension = ext ?: @"png";
             return payload;
         }
     }
@@ -177,16 +217,65 @@
 
     // 兜底：若文本为空但仍有图片（如富文本容器内仅有单张图片）
     if (pb.hasImages) {
-        UIImage *img = pb.image;
-        NSData *pngData = img ? UIImagePNGRepresentation(img) : nil;
-        if (pngData.length > 0) {
+        NSString *ext = nil;
+        NSData *imgData = [self extractBestImageDataFromPasteboard:pb outExtension:&ext];
+        if (imgData.length > 0) {
             payload.kind = SCTClipboardItemKindImage;
-            payload.pngData = pngData;
+            payload.pngData = imgData;
+            payload.imageFileExtension = ext ?: @"png";
             return payload;
         }
     }
 
     return payload;
+}
+
+- (nullable NSData *)extractBestImageDataFromPasteboard:(UIPasteboard *)pb
+                                          outExtension:(NSString * _Nullable * _Nullable)outExt {
+    NSData *pngData = [pb dataForPasteboardType:@"public.png"];
+    NSUInteger pngFrames = 0;
+    BOOL pngValid = SCTDetectImageMetadata(pngData, NULL, &pngFrames);
+    if (pngValid && pngFrames > 1) {
+        if (outExt) *outExt = @"png";
+        return pngData;
+    }
+
+    NSData *gifData = [pb dataForPasteboardType:@"com.compuserve.gif"];
+    if (SCTDetectImageMetadata(gifData, NULL, NULL)) {
+        if (outExt) *outExt = @"gif";
+        return gifData;
+    }
+
+    NSData *webpData = [pb dataForPasteboardType:@"org.webmproject.webp"];
+    NSUInteger webpFrames = 0;
+    BOOL webpValid = SCTDetectImageMetadata(webpData, NULL, &webpFrames);
+    if (webpValid && webpFrames > 1) {
+        if (outExt) *outExt = @"webp";
+        return webpData;
+    }
+
+    if (pngValid) {
+        if (outExt) *outExt = @"png";
+        return pngData;
+    }
+    if (webpValid) {
+        if (outExt) *outExt = @"webp";
+        return webpData;
+    }
+
+    NSData *jpegData = [pb dataForPasteboardType:@"public.jpeg"];
+    if (SCTDetectImageMetadata(jpegData, NULL, NULL)) {
+        if (outExt) *outExt = @"jpg";
+        return jpegData;
+    }
+
+    UIImage *img = pb.image;
+    NSData *fallbackPNG = img ? UIImagePNGRepresentation(img) : nil;
+    if (fallbackPNG.length > 0) {
+        if (outExt) *outExt = @"png";
+        return fallbackPNG;
+    }
+    return nil;
 }
 
 - (BOOL)writeTextSilently:(NSString *)text {
@@ -211,16 +300,32 @@
 
 - (BOOL)writeImageDataSilently:(NSData *)imageData {
     if (!imageData || imageData.length == 0) return NO;
-    UIImage *image = [UIImage imageWithData:imageData];
-    if (!image) return NO;
 
-    // 统一编码为标准 PNG 以确保粘贴兼容性
-    NSData *pngData = UIImagePNGRepresentation(image) ?: imageData;
+    NSString *detectedUTI = nil;
+    NSUInteger frameCount = 0;
+    BOOL validSource = SCTDetectImageMetadata(imageData, &detectedUTI, &frameCount);
+
+    NSString *pasteboardType = nil;
+    NSData *dataToWrite = nil;
+
+    if (validSource && SCTIsPassthroughPasteboardImageUTI(detectedUTI)) {
+        // 原生支持的格式（含 APNG/PNG、GIF、WebP、JPEG、HEIC、TIFF）直接无损透传字节流，防止 UIImage 解码丢失动图帧
+        pasteboardType = detectedUTI;
+        dataToWrite = imageData;
+    } else {
+        UIImage *image = [UIImage imageWithData:imageData];
+        if (!image) return NO;
+        NSData *pngData = UIImagePNGRepresentation(image);
+        if (!pngData || pngData.length == 0) return NO;
+        pasteboardType = @"public.png";
+        dataToWrite = pngData;
+    }
+
     __block BOOL ok = NO;
     void (^work)(void) = ^{
         self.suppressUntilTimestamp = [[NSDate date] timeIntervalSince1970] + 0.9;
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
-        [pb setData:pngData forPasteboardType:@"public.png"];
+        pb.items = @[@{ pasteboardType: dataToWrite }];
         NSInteger afterCount = pb.changeCount;
         self.lastSelfWrittenChangeCount = afterCount;
         self.lastObservedChangeCount = afterCount;
