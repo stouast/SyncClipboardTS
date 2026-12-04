@@ -277,8 +277,9 @@ final class SyncEngine: ObservableObject {
 
         case .image:
             guard config.syncImage || manual else { return }
-            guard let pngData = payload.pngData, !pngData.isEmpty else { return }
-            await uploadImageProfile(pngData, force: manual)
+            guard let imageData = payload.pngData, !imageData.isEmpty else { return }
+            let ext = (payload.imageFileExtension?.isEmpty == false) ? payload.imageFileExtension! : "png"
+            await uploadImageProfile(imageData, fileExtension: ext, force: manual)
 
         case .file:
             guard let fileURLs = payload.fileURLs, !fileURLs.isEmpty else { return }
@@ -390,9 +391,22 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    private func uploadImageProfile(_ pngData: Data, force: Bool) async {
-        let contentHash = CryptoHelper.sha256UpperHex(pngData)
-        let fileName = "Image_\(contentHash.prefix(32)).png"
+    private func uploadImageProfile(
+        _ imageData: Data,
+        preferredFileName: String? = nil,
+        fileExtension: String = "png",
+        force: Bool
+    ) async {
+        let contentHash = CryptoHelper.sha256UpperHex(imageData)
+        let cleanExt = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
+        let finalExt = cleanExt.isEmpty ? "png" : cleanExt
+        let fallbackName = "Image_\(contentHash.prefix(32)).\(finalExt)"
+        let fileName: String
+        if let preferred = preferredFileName, !preferred.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fileName = ZipArchiveHelper.sanitizedFileName(preferred, fallback: fallbackName)
+        } else {
+            fileName = fallbackName
+        }
         let profileHash = CryptoHelper.combineFileProfileHash(fileName: fileName, contentHashUpper: contentHash)
         let identity = "IMAGE-\(profileHash)"
 
@@ -409,7 +423,7 @@ final class SyncEngine: ObservableObject {
             try await cleanupPreviousRemoteFilesIfNeeded()
 
             try await webDavClient.withRetry(retryTimes: config.retryTimes) {
-                try await self.webDavClient.putTransferFile(fileName: fileName, data: pngData)
+                try await self.webDavClient.putTransferFile(fileName: fileName, data: imageData)
             }
 
             let dto = ProfileDto(
@@ -419,7 +433,7 @@ final class SyncEngine: ObservableObject {
                 hasData: true,
                 dataName: fileName,
                 transferDataHash: contentHash,
-                size: Int64(pngData.count),
+                size: Int64(imageData.count),
                 syncedAt: ProfileDto.iso8601Now()
             )
             try await webDavClient.withRetry(retryTimes: config.retryTimes) {
@@ -430,7 +444,7 @@ final class SyncEngine: ObservableObject {
             if config.enableHistory {
                 let tempImgURL = SharedContainer.tempTransferDirURL.appendingPathComponent("up_\(UUID().uuidString)_\(fileName)")
                 do {
-                    try pngData.write(to: tempImgURL, options: .atomic)
+                    try imageData.write(to: tempImgURL, options: .atomic)
                     _ = try HistoryStore.shared.addFileBasedRecord(
                         type: .image,
                         hash: profileHash,
@@ -447,7 +461,7 @@ final class SyncEngine: ObservableObject {
                 }
             }
 
-            let sizeStr = CryptoHelper.formatByteSize(Int64(pngData.count))
+            let sizeStr = CryptoHelper.formatByteSize(Int64(imageData.count))
             markSyncSuccess(direction: "↑ 上传", summary: "[图片] \(fileName) (\(sizeStr))", hash: profileHash, isUpload: true)
         } catch {
             markSyncError("上传图片失败：\(error.localizedDescription)")
@@ -1406,9 +1420,8 @@ final class SyncEngine: ObservableObject {
             let full = HistoryStore.shared.readFullText(for: record)
             requestShareItems([full])
         case .image:
-            if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path),
-               let img = UIImage(contentsOfFile: url.path) {
-                requestShareItems([img, url])
+            if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) {
+                requestShareItems([url])
             } else {
                 markSyncError("历史图片文件已不存在")
             }
@@ -1436,7 +1449,13 @@ final class SyncEngine: ObservableObject {
                 markSyncError("历史图片文件已丢失，无法重传")
                 return
             }
-            await uploadImageProfile(data, force: true)
+            let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension.lowercased()
+            await uploadImageProfile(
+                data,
+                preferredFileName: record.fileName ?? url.lastPathComponent,
+                fileExtension: ext,
+                force: true
+            )
         case .file:
             guard let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) else {
                 markSyncError("历史文件已丢失，无法重传")
