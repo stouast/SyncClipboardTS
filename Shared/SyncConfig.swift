@@ -7,13 +7,26 @@ struct SyncConfig: Codable, Equatable {
     var password: String = ""
     var allowInsecureSSL: Bool = false
 
-    // 同步行为配置
+    // 同步行为配置（对齐原版 SyncClipboard SyncConfig.cs）
     var syncEnabled: Bool = true
     var autoPull: Bool = true
     var autoPush: Bool = true
     var syncText: Bool = true
     var syncImage: Bool = true
+    var syncSingleFile: Bool = true
+    var syncMultiFile: Bool = true
+    var maxFileSizeMB: Int = AppConstants.defaultMaxFileSizeMB
+    var retryTimes: Int = 3
+    var timeoutSeconds: Int = 100
     var pollIntervalSeconds: Double = 2.5
+
+    // 顶部弹窗配置（对齐原版 NotifyOnDownloaded & NotificationDurationSeconds）
+    var notifyOnFileDownloaded: Bool = true
+    var notificationDurationSeconds: Int = 6
+
+    // 历史记录配置（对齐原版 HistoryConfig.cs，MaxItemCount 限制最大 100）
+    var enableHistory: Bool = true
+    var maxHistoryCount: Int = AppConstants.maxAllowedHistoryCount
 
     /// 是否将超过 10240 字的长文本直接内联在 SyncClipboard.json 中而不拆分为 .txt 附件。
     /// 注：无论开关与否，type 始终为 "Text"，电脑端 SyncClipboard 均会还原为纯文本而非文件。
@@ -52,7 +65,27 @@ struct SyncConfig: Codable, Equatable {
         autoPush = try c.decodeIfPresent(Bool.self, forKey: .autoPush) ?? defaults.autoPush
         syncText = try c.decodeIfPresent(Bool.self, forKey: .syncText) ?? defaults.syncText
         syncImage = try c.decodeIfPresent(Bool.self, forKey: .syncImage) ?? defaults.syncImage
+        syncSingleFile = try c.decodeIfPresent(Bool.self, forKey: .syncSingleFile) ?? defaults.syncSingleFile
+        syncMultiFile = try c.decodeIfPresent(Bool.self, forKey: .syncMultiFile) ?? defaults.syncMultiFile
+
+        let rawMaxSizeMB = try c.decodeIfPresent(Int.self, forKey: .maxFileSizeMB) ?? defaults.maxFileSizeMB
+        maxFileSizeMB = max(1, min(200, rawMaxSizeMB))
+
+        let rawRetry = try c.decodeIfPresent(Int.self, forKey: .retryTimes) ?? defaults.retryTimes
+        retryTimes = max(0, min(5, rawRetry))
+
+        let rawTimeout = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? defaults.timeoutSeconds
+        timeoutSeconds = max(15, min(300, rawTimeout))
+
         pollIntervalSeconds = try c.decodeIfPresent(Double.self, forKey: .pollIntervalSeconds) ?? defaults.pollIntervalSeconds
+
+        notifyOnFileDownloaded = try c.decodeIfPresent(Bool.self, forKey: .notifyOnFileDownloaded) ?? defaults.notifyOnFileDownloaded
+        let rawDuration = try c.decodeIfPresent(Int.self, forKey: .notificationDurationSeconds) ?? defaults.notificationDurationSeconds
+        notificationDurationSeconds = max(0, min(30, rawDuration))
+
+        enableHistory = try c.decodeIfPresent(Bool.self, forKey: .enableHistory) ?? defaults.enableHistory
+        let rawMaxHistory = try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? defaults.maxHistoryCount
+        maxHistoryCount = max(1, min(AppConstants.maxAllowedHistoryCount, rawMaxHistory))
 
         inlineLongText = try c.decodeIfPresent(Bool.self, forKey: .inlineLongText) ?? defaults.inlineLongText
         deletePreviousFilesOnPush = try c.decodeIfPresent(Bool.self, forKey: .deletePreviousFilesOnPush) ?? defaults.deletePreviousFilesOnPush
@@ -66,6 +99,14 @@ struct SyncConfig: Codable, Equatable {
         indicatorSize = try c.decodeIfPresent(Double.self, forKey: .indicatorSize) ?? defaults.indicatorSize
         indicatorMaxOpacity = try c.decodeIfPresent(Double.self, forKey: .indicatorMaxOpacity) ?? defaults.indicatorMaxOpacity
         indicatorHideWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .indicatorHideWhenLocked) ?? defaults.indicatorHideWhenLocked
+    }
+
+    var clampedMaxHistoryCount: Int {
+        max(1, min(AppConstants.maxAllowedHistoryCount, maxHistoryCount))
+    }
+
+    var maxFileSizeBytes: Int64 {
+        Int64(max(1, min(200, maxFileSizeMB))) * 1024 * 1024
     }
 
     var normalizedBaseURL: String {
@@ -96,10 +137,17 @@ struct SyncConfig: Codable, Equatable {
     }
 
     func save() {
+        var sanitized = self
+        sanitized.maxHistoryCount = clampedMaxHistoryCount
+        sanitized.maxFileSizeMB = max(1, min(200, sanitized.maxFileSizeMB))
+        sanitized.retryTimes = max(0, min(5, sanitized.retryTimes))
+        sanitized.timeoutSeconds = max(15, min(300, sanitized.timeoutSeconds))
+        sanitized.notificationDurationSeconds = max(0, min(30, sanitized.notificationDurationSeconds))
+
         let url = SharedContainer.configFileURL
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(self) {
+        if let data = try? encoder.encode(sanitized) {
             try? data.write(to: url, options: .atomic)
         }
     }

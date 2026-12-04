@@ -4,6 +4,23 @@
 #include <dlfcn.h>
 #include <notify.h>
 #include <unistd.h>
+#include <objc/message.h>
+
+@protocol SCTFGOpenOptionsProtocol <NSObject>
++ (instancetype)optionsWithDictionary:(NSDictionary *)dictionary;
+@end
+
+@protocol SCTFGOpenServiceProtocol <NSObject>
++ (instancetype)serviceWithDefaultShellEndpoint;
+- (void)openApplication:(NSString *)bundleID
+            withOptions:(id)options
+             completion:(void (^)(id _Nullable process, NSError * _Nullable error))completion;
+@end
+
+@protocol SCTLSWorkspaceProtocol <NSObject>
++ (instancetype)defaultWorkspace;
+- (BOOL)openApplicationWithBundleID:(NSString *)bundleID;
+@end
 
 // XNU memorystatus 常量定义
 #define MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK 5
@@ -165,6 +182,53 @@ void SCTInitializeFrontBoardSystemShell(void) {
 - (void)postDarwinNotification:(NSString *)name {
     if (!name.length) return;
     notify_post(name.UTF8String);
+}
+
+- (void)activateAppToForegroundWithCompletion:(void (^ _Nullable)(BOOL success))completion {
+    NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
+    if (!bundleID.length) {
+        if (completion) completion(NO);
+        return;
+    }
+
+    dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+    Class svcCls = NSClassFromString(@"FBSOpenApplicationService");
+    Class optCls = NSClassFromString(@"FBSOpenApplicationOptions");
+
+    if (svcCls && optCls &&
+        [svcCls respondsToSelector:@selector(serviceWithDefaultShellEndpoint)] &&
+        [optCls respondsToSelector:@selector(optionsWithDictionary:)]) {
+        id options = [(id<SCTFGOpenOptionsProtocol>)optCls optionsWithDictionary:@{}];
+        id<SCTFGOpenServiceProtocol> service = [(id<SCTFGOpenServiceProtocol>)svcCls serviceWithDefaultShellEndpoint];
+        if (service) {
+            [service openApplication:bundleID withOptions:options completion:^(id _Nullable process, NSError * _Nullable error) {
+                BOOL ok = (error == nil);
+                if (!ok) {
+                    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+                    if (wsCls && [wsCls respondsToSelector:@selector(defaultWorkspace)]) {
+                        id<SCTLSWorkspaceProtocol> ws = [(id<SCTLSWorkspaceProtocol>)wsCls defaultWorkspace];
+                        if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)]) {
+                            ok = [ws openApplicationWithBundleID:bundleID];
+                        }
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (completion) completion(ok);
+                });
+            }];
+            return;
+        }
+    }
+
+    BOOL fallbackOK = NO;
+    Class wsCls = NSClassFromString(@"LSApplicationWorkspace");
+    if (wsCls && [wsCls respondsToSelector:@selector(defaultWorkspace)]) {
+        id<SCTLSWorkspaceProtocol> ws = [(id<SCTLSWorkspaceProtocol>)wsCls defaultWorkspace];
+        if ([ws respondsToSelector:@selector(openApplicationWithBundleID:)]) {
+            fallbackOK = [ws openApplicationWithBundleID:bundleID];
+        }
+    }
+    if (completion) completion(fallbackOK);
 }
 
 @end
