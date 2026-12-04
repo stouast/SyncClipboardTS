@@ -24,6 +24,9 @@ void SCTInitializeFrontBoardSystemShell(void);
 /// 发送跨进程 Darwin 通知
 - (void)postDarwinNotification:(NSString *)name NS_SWIFT_NAME(postDarwinNotification(_:));
 
+/// 将当前应用从后台拉回前台（用于点击悬浮弹窗分享按钮时稳定弹出系统分享面板）
+- (void)activateAppToForegroundWithCompletion:(void (^ _Nullable)(BOOL success))completion NS_SWIFT_NAME(activateAppToForeground(_:));
+
 @end
 
 NS_ASSUME_NONNULL_END

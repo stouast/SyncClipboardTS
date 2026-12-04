@@ -1,14 +1,50 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MainDashboardView: View {
     @EnvironmentObject private var engine: SyncEngine
+    @EnvironmentObject private var historyStore: HistoryStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var draftConfig: SyncConfig = SyncConfig.load()
     @State private var toastBanner: String?
     @State private var showPassword: Bool = false
+    @State private var showFileImporter: Bool = false
 
     var body: some View {
+        TabView {
+            dashboardTab
+                .tabItem {
+                    Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                }
+
+            HistoryListView()
+                .tabItem {
+                    Label("历史", systemImage: "clock.arrow.circlepath")
+                }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                Task {
+                    await engine.uploadSelectedFiles(urls)
+                    showToast("已完成文件发送处理")
+                }
+            case .failure(let err):
+                showToast("选择文件失败：\(err.localizedDescription)")
+            }
+        }
+        .onAppear {
+            draftConfig = engine.config
+        }
+    }
+
+    private var dashboardTab: some View {
         NavigationView {
             Group {
                 if horizontalSizeClass == .regular {
@@ -76,9 +112,6 @@ struct MainDashboardView: View {
             }
         }
         .navigationViewStyle(.stack)
-        .onAppear {
-            draftConfig = engine.config
-        }
     }
 
     // MARK: - 1. 运行状态总览卡片
@@ -314,6 +347,15 @@ struct MainDashboardView: View {
                         }
                     }
                 }
+
+                ActionButton(
+                    title: engine.isUploadingFiles ? "正在打包/上传文件…" : "选择文件发送到电脑 (支持多选)",
+                    icon: "doc.badge.arrow.up",
+                    tint: .indigo
+                ) {
+                    engine.updateConfig(draftConfig)
+                    showFileImporter = true
+                }
             }
         }
     }
@@ -505,6 +547,141 @@ struct MainDashboardView: View {
                 Toggle("本机复制时静默自动上传", isOn: liveConfigBinding(\.autoPush))
                 Toggle("同步文本 (Text)", isOn: liveConfigBinding(\.syncText))
                 Toggle("同步图片 (Image，严格校验双 SHA-256)", isOn: liveConfigBinding(\.syncImage))
+                Toggle("同步单个文件 (File，自动校验 SHA-256)", isOn: liveConfigBinding(\.syncSingleFile))
+                Toggle("同步多文件 / 文件夹压缩包 (Group ZIP)", isOn: liveConfigBinding(\.syncMultiFile))
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("单次传输文件大小上限")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(draftConfig.maxFileSizeMB) MB")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundColor(.accentColor)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(draftConfig.maxFileSizeMB) },
+                            set: { newVal in
+                                draftConfig.maxFileSizeMB = max(1, min(200, Int(newVal)))
+                                engine.updateConfig(draftConfig)
+                            }
+                        ),
+                        in: 1...200,
+                        step: 1
+                    )
+                }
+
+                HStack {
+                    Text("失败重试次数")
+                        .font(.subheadline)
+                    Spacer()
+                    Stepper("\(draftConfig.retryTimes) 次", value: liveConfigBinding(\.retryTimes), in: 0...5)
+                        .labelsHidden()
+                    Text("\(draftConfig.retryTimes) 次")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundColor(.secondary)
+                        .frame(minWidth: 42, alignment: .trailing)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("网络请求超时时间")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(draftConfig.timeoutSeconds) 秒")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundColor(.accentColor)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { Double(draftConfig.timeoutSeconds) },
+                            set: { newVal in
+                                draftConfig.timeoutSeconds = max(15, min(300, Int(newVal)))
+                                engine.updateConfig(draftConfig)
+                            }
+                        ),
+                        in: 15...300,
+                        step: 5
+                    )
+                }
+
+                Divider()
+
+                Toggle("收到同步文件时弹出 CopyLog 风格顶部弹窗", isOn: liveConfigBinding(\.notifyOnFileDownloaded))
+                if draftConfig.notifyOnFileDownloaded {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("顶部弹窗自动收起时长")
+                                .font(.subheadline)
+                            Spacer()
+                            Text(draftConfig.notificationDurationSeconds == 0 ? "不自动关闭" : "\(draftConfig.notificationDurationSeconds) 秒")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundColor(.accentColor)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(draftConfig.notificationDurationSeconds) },
+                                set: { newVal in
+                                    draftConfig.notificationDurationSeconds = max(0, min(30, Int(newVal)))
+                                    engine.updateConfig(draftConfig)
+                                }
+                            ),
+                            in: 0...30,
+                            step: 1
+                        )
+                    }
+                    Button {
+                        engine.showPreviewFileBanner()
+                    } label: {
+                        Label("预览顶部文件弹窗效果", systemImage: "rectangle.topthird.inset.filled")
+                            .font(.footnote.weight(.medium))
+                    }
+                }
+
+                Divider()
+
+                Toggle("启用剪贴板与文件历史记录", isOn: liveConfigBinding(\.enableHistory))
+                if draftConfig.enableHistory {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("最大历史数量 (上限 100)")
+                                .font(.subheadline)
+                            Spacer()
+                            Text("\(draftConfig.clampedMaxHistoryCount) 条")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundColor(.accentColor)
+                        }
+                        Slider(
+                            value: Binding(
+                                get: { Double(draftConfig.clampedMaxHistoryCount) },
+                                set: { newVal in
+                                    draftConfig.maxHistoryCount = max(1, min(100, Int(newVal)))
+                                    engine.updateConfig(draftConfig)
+                                }
+                            ),
+                            in: 1...100,
+                            step: 1
+                        )
+                    }
+                    HStack {
+                        Text("当前占用 \(CryptoHelper.formatByteSize(historyStore.totalStorageBytes)) · 已存 \(historyStore.records.count) 条")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        Button("清理孤儿缓存") {
+                            historyStore.reconcileOrphanFiles()
+                            historyStore.recalculateStorageBytes()
+                            showToast("已清扫磁盘孤儿缓存")
+                        }
+                        .font(.caption)
+                    }
+                }
+                Text("超出最大数量后会自动删除最旧记录并物理清理对应本地文件/压缩包；弹窗点击删除时也会同步从历史记录移除。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
 
                 Divider()
 

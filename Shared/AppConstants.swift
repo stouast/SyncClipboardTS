@@ -16,6 +16,8 @@ enum AppConstants {
     static let inlineTextThreshold = 10240
     static let remoteMetadataFileName = "SyncClipboard.json"
     static let remoteFileFolder = "file"
+    static let maxAllowedHistoryCount = 100
+    static let defaultMaxFileSizeMB = 20
 
     // 心跳超时判定（秒）：小组件检测到超过该时间无心跳则触发后台静默唤醒
     static let heartbeatStaleInterval: TimeInterval = 20.0
@@ -67,6 +69,28 @@ enum SharedContainer {
 
     static var tempTransferDirURL: URL {
         let url = directoryURL().appendingPathComponent("transfer_cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static var historyDirURL: URL {
+        let url = directoryURL().appendingPathComponent("history", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static var historyIndexFileURL: URL {
+        historyDirURL.appendingPathComponent("index.json")
+    }
+
+    static var historyItemsDirURL: URL {
+        let url = historyDirURL.appendingPathComponent("items", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static var receivedTempDirURL: URL {
+        let url = directoryURL().appendingPathComponent("received_temp", isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }

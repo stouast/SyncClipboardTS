@@ -105,6 +105,33 @@
     payload.changeCount = pb.changeCount;
     payload.kind = SCTClipboardItemKindEmpty;
 
+    // 0. 优先检测是否包含真实存在的本地文件 URL（public.file-url），兼容 iPadOS 文件 App 复制单个/多个文件
+    NSMutableArray<NSURL *> *resolvedFiles = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSDictionary<NSString *, id> *item in pb.items) {
+        id rawFileVal = item[@"public.file-url"];
+        if (!rawFileVal) continue;
+        NSURL *candidateURL = nil;
+        if ([rawFileVal isKindOfClass:[NSURL class]]) {
+            candidateURL = (NSURL *)rawFileVal;
+        } else if ([rawFileVal isKindOfClass:[NSData class]]) {
+            NSString *urlStr = [[NSString alloc] initWithData:(NSData *)rawFileVal encoding:NSUTF8StringEncoding];
+            if (urlStr.length > 0) {
+                candidateURL = [NSURL URLWithString:urlStr];
+            }
+        } else if ([rawFileVal isKindOfClass:[NSString class]]) {
+            candidateURL = [NSURL URLWithString:(NSString *)rawFileVal];
+        }
+        if (candidateURL && candidateURL.isFileURL && candidateURL.path.length > 0 && [fm fileExistsAtPath:candidateURL.path]) {
+            [resolvedFiles addObject:candidateURL];
+        }
+    }
+    if (resolvedFiles.count > 0) {
+        payload.kind = SCTClipboardItemKindFile;
+        payload.fileURLs = [resolvedFiles copy];
+        return payload;
+    }
+
     // 判断首个剪贴板项的类型优先级（区分纯图片复制与带富文本的字符串复制）
     NSDictionary<NSString *, id> *firstItem = pb.items.firstObject;
     NSArray<NSString *> *keys = firstItem.allKeys ?: @[];

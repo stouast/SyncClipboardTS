@@ -6,12 +6,14 @@ typedef NS_ENUM(NSInteger, SCTClipboardItemKind) {
     SCTClipboardItemKindEmpty = 0,
     SCTClipboardItemKindText = 1,
     SCTClipboardItemKindImage = 2,
+    SCTClipboardItemKindFile = 3,
 };
 
 @interface SCTClipboardPayload : NSObject
 @property (nonatomic, assign) SCTClipboardItemKind kind;
 @property (nonatomic, copy, nullable) NSString *text;
 @property (nonatomic, strong, nullable) NSData *pngData;
+@property (nonatomic, copy, nullable) NSArray<NSURL *> *fileURLs;
 @property (nonatomic, assign) NSInteger changeCount;
 @end
 

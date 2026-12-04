@@ -62,8 +62,8 @@ final class WebDavClient {
         }
 
         let sessionCfg = URLSessionConfiguration.ephemeral
-        sessionCfg.timeoutIntervalForRequest = 20
-        sessionCfg.timeoutIntervalForResource = 90
+        sessionCfg.timeoutIntervalForRequest = min(30, Double(max(15, config.timeoutSeconds)))
+        sessionCfg.timeoutIntervalForResource = Double(max(15, config.timeoutSeconds))
         sessionCfg.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         sessionCfg.urlCache = nil
 
@@ -258,6 +258,91 @@ final class WebDavClient {
             throw WebDavError.httpStatus(http.statusCode, "下载附件 \(pureName) 失败")
         }
         return data
+    }
+
+    /// 流式下载远端 /file/{fileName} 到本地磁盘（避免大文件占用内存峰值）
+    func downloadTransferFile(fileName: String, to destinationURL: URL) async throws {
+        let pureName = (fileName as NSString).lastPathComponent
+        let fileURL = try buildURL(segments: [AppConstants.remoteFileFolder, pureName])
+        let req = makeRequest(url: fileURL, method: "GET")
+        let (tempURL, resp) = try await session.download(for: req)
+
+        let fm = FileManager.default
+        guard let http = resp as? HTTPURLResponse else {
+            try? fm.removeItem(at: tempURL)
+            throw WebDavError.httpStatus(-1, "无效响应")
+        }
+        if http.statusCode == 401 {
+            try? fm.removeItem(at: tempURL)
+            throw WebDavError.unauthorized
+        }
+        guard (200...299).contains(http.statusCode) else {
+            try? fm.removeItem(at: tempURL)
+            throw WebDavError.httpStatus(http.statusCode, "下载附件 \(pureName) 失败")
+        }
+
+        let parent = destinationURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        try fm.moveItem(at: tempURL, to: destinationURL)
+    }
+
+    /// 流式上传本地磁盘文件到远端 /file/{fileName}
+    func putTransferFile(fileName: String, fromFile localFileURL: URL) async throws {
+        try await ensureRemoteFileDirectory()
+        let pureName = (fileName as NSString).lastPathComponent
+        let fileURL = try buildURL(segments: [AppConstants.remoteFileFolder, pureName])
+        let req = makeRequest(url: fileURL, method: "PUT", contentType: "application/octet-stream")
+
+        let (_, resp) = try await session.upload(for: req, fromFile: localFileURL)
+        guard let http = resp as? HTTPURLResponse else {
+            throw WebDavError.httpStatus(-1, "无效响应")
+        }
+        if http.statusCode == 401 { throw WebDavError.unauthorized }
+        if http.statusCode == 404 || http.statusCode == 409 {
+            try await ensureRemoteFileDirectory(force: true)
+            let (_, retryResp) = try await session.upload(for: req, fromFile: localFileURL)
+            if let retryHttp = retryResp as? HTTPURLResponse, (200...299).contains(retryHttp.statusCode) {
+                return
+            }
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw WebDavError.httpStatus(http.statusCode, "上传附件 \(pureName) 失败")
+        }
+    }
+
+    /// 带瞬态错误重试的通用请求包装器（对齐原版 RetryTimes）
+    func withRetry<T>(retryTimes: Int, operation: () async throws -> T) async throws -> T {
+        let attempts = max(0, min(5, retryTimes))
+        var lastError: Error?
+        for idx in 0...attempts {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch let err as WebDavError {
+                lastError = err
+                switch err {
+                case .unauthorized, .invalidURL:
+                    throw err
+                case .httpStatus(let code, _) where (400...499).contains(code) && code != 408 && code != 429:
+                    throw err
+                default:
+                    break
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+
+            if idx < attempts {
+                let delayNs = UInt64(min(8, idx + 1)) * 1_000_000_000
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+        }
+        throw lastError ?? WebDavError.httpStatus(-1, "请求重试失败")
     }
 
     /// 推送前清理远端 /file/ 目录下的旧临时附件（对齐 SyncClipboard WebDavAdapter.CleanupTempFilesAsync）

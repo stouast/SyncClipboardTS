@@ -14,6 +14,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         let rootView = MainDashboardView()
             .environmentObject(SyncEngine.shared)
+            .environmentObject(HistoryStore.shared)
 
         let window = UIWindow(windowScene: windowScene)
         window.rootViewController = UIHostingController(rootView: rootView)
@@ -34,6 +35,12 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         traitCollection previousTraitCollection: UITraitCollection
     ) {
         SCTOverlayIndicator.shared().refreshOrientation()
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        Task { @MainActor in
+            SyncEngine.shared.consumePendingShareIfNeeded()
+        }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {

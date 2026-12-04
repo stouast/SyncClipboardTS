@@ -13,6 +13,32 @@ enum CryptoHelper {
         return sha256UpperHex(Data(text.utf8))
     }
 
+    /// 流式计算大文件 SHA-256（分块 256KB 读取，防止内存峰值过大）
+    static func sha256UpperHex(fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        let chunkSize = 256 * 1024
+        while true {
+            let chunk: Data? = autoreleasepool {
+                let d = handle.readData(ofLength: chunkSize)
+                return d.isEmpty ? nil : d
+            }
+            guard let data = chunk else { break }
+            hasher.update(data: data)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02X", $0) }.joined()
+    }
+
+    /// 格式化字节数为可读字符串
+    static func formatByteSize(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useBytes, .useKB, .useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: max(0, bytes))
+    }
+
     /// 计算 SyncClipboard 的 Image / File 组合哈希：
     /// Profile.Hash = UpperHex(SHA256(UTF8_noBOM("\(fileName)|\(contentSha256Upper)")))
     static func combineFileProfileHash(fileName: String, contentHashUpper: String) -> String {

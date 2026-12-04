@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import WidgetKit
 import Combine
+import UniformTypeIdentifiers
 
 enum LivePullOutcome: String, Equatable {
     case updated = "已同步"
@@ -30,6 +31,7 @@ final class SyncEngine: ObservableObject {
     @Published private(set) var status: RuntimeStatusSnapshot
     @Published private(set) var isTestingConnection: Bool = false
     @Published private(set) var isPullingNow: Bool = false
+    @Published private(set) var isUploadingFiles: Bool = false
     @Published private(set) var latestPullRecord: LivePullRecord?
     @Published private(set) var livePullHistory: [LivePullRecord] = []
 
@@ -39,8 +41,11 @@ final class SyncEngine: ObservableObject {
     private var isSyncingNow: Bool = false
     private var pullSequenceCounter: Int = 0
 
-    /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环
+    /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环与删除后重复拉取
     private var lastSyncedIdentityKey: String = ""
+
+    /// 后台点击顶部弹窗「分享」时暂存待分享条目，唤醒前台后立刻弹出系统分享面板
+    private var pendingShareItems: [Any]?
 
     private var commandNotifyToken: Int32 = -1
     private var configNotifyToken: Int32 = -1
@@ -59,7 +64,9 @@ final class SyncEngine: ObservableObject {
 
     func start() {
         applyRuntimeSettings()
+        HistoryStore.shared.enforceMaxCount(config.clampedMaxHistoryCount)
         registerDarwinListeners()
+        registerLifecycleListeners()
         startHeartbeatTimer()
         startPasteboardObserver()
         restartPollingLoop()
@@ -72,18 +79,32 @@ final class SyncEngine: ObservableObject {
 
     func updateConfig(_ newConfig: SyncConfig) {
         let oldConfig = self.config
-        self.config = newConfig
-        newConfig.save()
+        var sanitized = newConfig
+        sanitized.maxHistoryCount = sanitized.clampedMaxHistoryCount
+        sanitized.maxFileSizeMB = max(1, min(200, sanitized.maxFileSizeMB))
+        sanitized.retryTimes = max(0, min(5, sanitized.retryTimes))
+        sanitized.timeoutSeconds = max(15, min(300, sanitized.timeoutSeconds))
+        sanitized.notificationDurationSeconds = max(0, min(30, sanitized.notificationDurationSeconds))
 
-        self.webDavClient = WebDavClient(config: newConfig)
+        self.config = sanitized
+        sanitized.save()
+
+        self.webDavClient = WebDavClient(config: sanitized)
         applyRuntimeSettings()
 
-        if oldConfig.pollIntervalSeconds != newConfig.pollIntervalSeconds ||
-           oldConfig.syncEnabled != newConfig.syncEnabled ||
-           oldConfig.autoPull != newConfig.autoPull ||
-           oldConfig.normalizedBaseURL != newConfig.normalizedBaseURL ||
-           oldConfig.username != newConfig.username ||
-           oldConfig.password != newConfig.password {
+        // 若最大历史记录条数调小，立即淘汰并物理清除超限条目及磁盘文件
+        if sanitized.clampedMaxHistoryCount != oldConfig.clampedMaxHistoryCount {
+            HistoryStore.shared.enforceMaxCount(sanitized.clampedMaxHistoryCount)
+        }
+
+        if oldConfig.pollIntervalSeconds != sanitized.pollIntervalSeconds ||
+           oldConfig.syncEnabled != sanitized.syncEnabled ||
+           oldConfig.autoPull != sanitized.autoPull ||
+           oldConfig.normalizedBaseURL != sanitized.normalizedBaseURL ||
+           oldConfig.username != sanitized.username ||
+           oldConfig.password != sanitized.password ||
+           oldConfig.allowInsecureSSL != sanitized.allowInsecureSSL ||
+           oldConfig.timeoutSeconds != sanitized.timeoutSeconds {
             restartPollingLoop()
         }
     }
@@ -117,6 +138,18 @@ final class SyncEngine: ObservableObject {
             status.isSyncActive = true
         }
         persistStatus(reloadWidget: true)
+    }
+
+    private func registerLifecycleListeners() {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.consumePendingShareIfNeeded()
+            }
+        }
     }
 
     // MARK: - 心跳与跨进程指令监听
@@ -181,7 +214,7 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - 本地剪贴板静默监听 -> 自动上传 WebDAV
+    // MARK: - 本地剪贴板静默监听 & 文件选择主动上传
 
     private func startPasteboardObserver() {
         SCTPasteboardMonitor.shared().startMonitoring { [weak self] payload in
@@ -203,6 +236,32 @@ final class SyncEngine: ObservableObject {
         await handleLocalClipboardChanged(payload, manual: manual)
     }
 
+    /// 供 App 内「发送文件」选择器调用，支持单文件（File）与多文件/文件夹（Group）上传
+    func uploadSelectedFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
+        guard config.isConfigured else {
+            markSyncError("请先配置 WebDAV 地址后再发送文件")
+            return
+        }
+
+        isUploadingFiles = true
+        defer { isUploadingFiles = false }
+
+        var scopedURLs: [URL] = []
+        for url in urls {
+            if url.startAccessingSecurityScopedResource() {
+                scopedURLs.append(url)
+            }
+        }
+        defer {
+            for url in scopedURLs {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        await uploadFilesList(urls, force: true)
+    }
+
     private func handleLocalClipboardChanged(_ payload: SCTClipboardPayload, manual: Bool) async {
         switch payload.kind {
         case .text:
@@ -215,6 +274,10 @@ final class SyncEngine: ObservableObject {
             guard let pngData = payload.pngData, !pngData.isEmpty else { return }
             await uploadImageProfile(pngData, force: manual)
 
+        case .file:
+            guard let fileURLs = payload.fileURLs, !fileURLs.isEmpty else { return }
+            await uploadFilesList(fileURLs, force: manual)
+
         case .empty:
             if manual {
                 appendLog(direction: "• 系统", summary: "当前本机剪贴板为空，无需上传")
@@ -222,6 +285,29 @@ final class SyncEngine: ObservableObject {
         @unknown default:
             break
         }
+    }
+
+    private func uploadFilesList(_ urls: [URL], force: Bool) async {
+        let fm = FileManager.default
+        let validURLs = urls.filter { fm.fileExists(atPath: $0.path) }
+        guard !validURLs.isEmpty else {
+            if force {
+                markSyncError("所选文件不存在或无法访问")
+            }
+            return
+        }
+
+        if validURLs.count == 1 {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: validURLs[0].path, isDirectory: &isDir), !isDir.boolValue {
+                guard config.syncSingleFile || force else { return }
+                await uploadSingleFileProfile(fileURL: validURLs[0], force: force)
+                return
+            }
+        }
+
+        guard config.syncMultiFile || force else { return }
+        await uploadGroupFilesProfile(urls: validURLs, force: force)
     }
 
     private func uploadTextProfile(_ fullText: String, force: Bool) async {
@@ -232,7 +318,6 @@ final class SyncEngine: ObservableObject {
         }
 
         do {
-            // 上传前先对比远端，若远端已是同一份数据则跳过重复上传（对齐 SyncClipboard UploadService）
             if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
                 lastSyncedIdentityKey = identity
                 return
@@ -244,13 +329,15 @@ final class SyncEngine: ObservableObject {
             let dto: ProfileDto
 
             if utf16Len > AppConstants.inlineTextThreshold && !config.inlineLongText {
-                // 标准长文本附件模式（type 依然是 "Text"，电脑端会读取 .txt 还原为纯文本）
                 let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "en_US_POSIX")
                 formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
                 let fileName = "Text_\(formatter.string(from: Date()))_\(textHash.prefix(6)).txt"
                 let textData = Data(fullText.utf8)
 
-                try await webDavClient.putTransferFile(fileName: fileName, data: textData)
+                try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                    try await self.webDavClient.putTransferFile(fileName: fileName, data: textData)
+                }
 
                 let preview = CryptoHelper.utf16SafePrefix(fullText, maxUTF16Units: AppConstants.inlineTextThreshold)
                 dto = ProfileDto(
@@ -264,7 +351,6 @@ final class SyncEngine: ObservableObject {
                     syncedAt: ProfileDto.iso8601Now()
                 )
             } else {
-                // 纯文本内联模式（直传全文至 SyncClipboard.json，零额外附件文件）
                 dto = ProfileDto(
                     type: .text,
                     hash: textHash,
@@ -277,8 +363,19 @@ final class SyncEngine: ObservableObject {
                 )
             }
 
-            try await webDavClient.putProfileDto(dto)
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putProfileDto(dto)
+            }
             lastSyncedIdentityKey = identity
+
+            if config.enableHistory {
+                HistoryStore.shared.addTextRecord(
+                    text: fullText,
+                    hash: textHash,
+                    direction: "↑ 上传",
+                    maxCount: config.clampedMaxHistoryCount
+                )
+            }
 
             let snippet = Self.makeSummary(fromText: fullText)
             markSyncSuccess(direction: "↑ 上传", summary: snippet, hash: textHash, isUpload: true)
@@ -288,10 +385,6 @@ final class SyncEngine: ObservableObject {
     }
 
     private func uploadImageProfile(_ pngData: Data, force: Bool) async {
-        // 严格对齐 SyncClipboard ImageProfile / FileProfile 双哈希计算：
-        // 1. TransferDataHash = UpperHex(SHA256(pngBytes))
-        // 2. fileName = "Image_<TransferDataHash前32位>.png"
-        // 3. Profile.Hash = UpperHex(SHA256(UTF8("\(fileName)|\(TransferDataHash)")))
         let contentHash = CryptoHelper.sha256UpperHex(pngData)
         let fileName = "Image_\(contentHash.prefix(32)).png"
         let profileHash = CryptoHelper.combineFileProfileHash(fileName: fileName, contentHashUpper: contentHash)
@@ -309,7 +402,9 @@ final class SyncEngine: ObservableObject {
 
             try await cleanupPreviousRemoteFilesIfNeeded()
 
-            try await webDavClient.putTransferFile(fileName: fileName, data: pngData)
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putTransferFile(fileName: fileName, data: pngData)
+            }
 
             let dto = ProfileDto(
                 type: .image,
@@ -321,13 +416,182 @@ final class SyncEngine: ObservableObject {
                 size: Int64(pngData.count),
                 syncedAt: ProfileDto.iso8601Now()
             )
-            try await webDavClient.putProfileDto(dto)
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putProfileDto(dto)
+            }
             lastSyncedIdentityKey = identity
 
-            let sizeKB = String(format: "%.1f KB", Double(pngData.count) / 1024.0)
-            markSyncSuccess(direction: "↑ 上传", summary: "[图片] \(fileName) (\(sizeKB))", hash: profileHash, isUpload: true)
+            if config.enableHistory {
+                let tempImgURL = SharedContainer.tempTransferDirURL.appendingPathComponent("up_\(UUID().uuidString)_\(fileName)")
+                do {
+                    try pngData.write(to: tempImgURL, options: .atomic)
+                    _ = try HistoryStore.shared.addFileBasedRecord(
+                        type: .image,
+                        hash: profileHash,
+                        transferDataHash: contentHash,
+                        displayText: fileName,
+                        fileName: fileName,
+                        sourceFileURL: tempImgURL,
+                        moveSource: true,
+                        direction: "↑ 上传",
+                        maxCount: config.clampedMaxHistoryCount
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: tempImgURL)
+                }
+            }
+
+            let sizeStr = CryptoHelper.formatByteSize(Int64(pngData.count))
+            markSyncSuccess(direction: "↑ 上传", summary: "[图片] \(fileName) (\(sizeStr))", hash: profileHash, isUpload: true)
         } catch {
             markSyncError("上传图片失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func uploadSingleFileProfile(fileURL: URL, force: Bool) async {
+        let fm = FileManager.default
+        let fileName = ZipArchiveHelper.sanitizedFileName(fileURL.lastPathComponent, fallback: "file")
+        let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
+        let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+
+        if fileSize > config.maxFileSizeBytes {
+            let msg = "跳过上传文件 \(fileName)：大小 \(CryptoHelper.formatByteSize(fileSize)) 超出上限 \(config.maxFileSizeMB) MB"
+            appendLog(direction: "• 系统", summary: msg)
+            if force {
+                markSyncError(msg)
+            }
+            return
+        }
+
+        do {
+            let contentHash = try CryptoHelper.sha256UpperHex(fileURL: fileURL)
+            let profileHash = CryptoHelper.combineFileProfileHash(fileName: fileName, contentHashUpper: contentHash)
+            let isImageExt = ProfileDto(type: .file, hash: profileHash, text: fileName, hasData: true, dataName: fileName).effectiveIsImage
+            let targetType: SyncProfileType = isImageExt ? .image : .file
+            let identity = "\(targetType.rawValue.uppercased())-\(profileHash)"
+
+            if !force && identity == lastSyncedIdentityKey {
+                return
+            }
+
+            if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
+                lastSyncedIdentityKey = identity
+                return
+            }
+
+            try await cleanupPreviousRemoteFilesIfNeeded()
+
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putTransferFile(fileName: fileName, fromFile: fileURL)
+            }
+
+            let dto = ProfileDto(
+                type: targetType,
+                hash: profileHash,
+                text: fileName,
+                hasData: true,
+                dataName: fileName,
+                transferDataHash: contentHash,
+                size: fileSize,
+                syncedAt: ProfileDto.iso8601Now()
+            )
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putProfileDto(dto)
+            }
+            lastSyncedIdentityKey = identity
+
+            if config.enableHistory {
+                _ = try? HistoryStore.shared.addFileBasedRecord(
+                    type: isImageExt ? .image : .file,
+                    hash: profileHash,
+                    transferDataHash: contentHash,
+                    displayText: fileName,
+                    fileName: fileName,
+                    sourceFileURL: fileURL,
+                    moveSource: false,
+                    direction: "↑ 上传",
+                    maxCount: config.clampedMaxHistoryCount
+                )
+            }
+
+            let sizeStr = CryptoHelper.formatByteSize(fileSize)
+            let label = isImageExt ? "[图片]" : "[文件]"
+            markSyncSuccess(direction: "↑ 上传", summary: "\(label) \(fileName) (\(sizeStr))", hash: profileHash, isUpload: true)
+        } catch {
+            markSyncError("上传文件 \(fileName) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func uploadGroupFilesProfile(urls: [URL], force: Bool) async {
+        let fm = FileManager.default
+        let workDir = SharedContainer.tempTransferDirURL.appendingPathComponent("zip_\(UUID().uuidString)", isDirectory: true)
+        defer {
+            // 确保打包临时目录无论成功与否均彻底清除
+            try? fm.removeItem(at: workDir)
+        }
+
+        do {
+            let result = try ZipArchiveHelper.buildGroupArchive(from: urls, outputDirectory: workDir)
+
+            let checkSize = max(result.zipSize, result.totalUncompressedSize)
+            if result.zipSize > config.maxFileSizeBytes {
+                let msg = "跳过上传文件组：归档大小 \(CryptoHelper.formatByteSize(result.zipSize)) 超出上限 \(config.maxFileSizeMB) MB"
+                appendLog(direction: "• 系统", summary: msg)
+                if force { markSyncError(msg) }
+                return
+            }
+
+            let identity = "GROUP-\(result.profileHash)"
+            if !force && identity == lastSyncedIdentityKey {
+                return
+            }
+            if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
+                lastSyncedIdentityKey = identity
+                return
+            }
+
+            try await cleanupPreviousRemoteFilesIfNeeded()
+
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putTransferFile(fileName: result.zipFileName, fromFile: result.zipURL)
+            }
+
+            let joinedNames = result.topLevelFileNames.joined(separator: "\n")
+            let dto = ProfileDto(
+                type: .group,
+                hash: result.profileHash,
+                text: joinedNames,
+                hasData: true,
+                dataName: result.zipFileName,
+                transferDataHash: result.transferDataHash,
+                size: result.totalUncompressedSize > 0 ? result.totalUncompressedSize : checkSize,
+                syncedAt: ProfileDto.iso8601Now()
+            )
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putProfileDto(dto)
+            }
+            lastSyncedIdentityKey = identity
+
+            if config.enableHistory {
+                _ = try? HistoryStore.shared.addFileBasedRecord(
+                    type: .group,
+                    hash: result.profileHash,
+                    transferDataHash: result.transferDataHash,
+                    displayText: joinedNames,
+                    fileName: result.zipFileName,
+                    sourceFileURL: result.zipURL,
+                    moveSource: true,
+                    groupFileNames: result.topLevelFileNames,
+                    direction: "↑ 上传",
+                    maxCount: config.clampedMaxHistoryCount
+                )
+            }
+
+            let sizeStr = CryptoHelper.formatByteSize(result.zipSize)
+            let summary = "[文件组] \(result.topLevelFileNames.count) 个项目 (\(sizeStr))"
+            markSyncSuccess(direction: "↑ 上传", summary: summary, hash: result.profileHash, isUpload: true)
+        } catch {
+            markSyncError("打包上传文件组失败：\(error.localizedDescription)")
         }
     }
 
@@ -344,7 +608,7 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    // MARK: - 定时轮询 WebDAV -> 哈希校验并静默写入本机剪贴板
+    // MARK: - 定时轮询 WebDAV -> 哈希校验并同步本机（文本/图片写入剪贴板，文件弹顶部弹窗）
 
     func restartPollingLoop() {
         pollTask?.cancel()
@@ -417,7 +681,7 @@ final class SyncEngine: ObservableObject {
                     manual: manual,
                     outcome: .unchanged,
                     summary: Self.describeRemoteDto(dto),
-                    detail: "与本机剪贴板一致 · \(Self.hashShortDetail(dto.hash))",
+                    detail: "与本机剪贴板一致 · \(Self.hashShortDetail(dto.hash) ?? "")",
                     errorMessage: nil
                 )
                 return
@@ -463,21 +727,83 @@ final class SyncEngine: ObservableObject {
                     detail: "已写入本机剪贴板 · SHA256 \(applied.hash.prefix(12))",
                     errorMessage: nil
                 )
+            } else if dto.type == .file {
+                guard config.syncSingleFile || manual else {
+                    recoverConnectionStateIfNeeded(reloadWidget: false)
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: "已关闭单文件自动同步",
+                        errorMessage: nil
+                    )
+                    return
+                }
+                if let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
+                    lastSyncedIdentityKey = remoteIdentity
+                    let msg = "文件超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: msg,
+                        errorMessage: nil
+                    )
+                    appendLog(direction: "• 系统", summary: "已跳过接收：\(dto.dataName ?? dto.text) — \(msg)")
+                    return
+                }
+                let applied = try await applyRemoteFileProfile(dto, remoteIdentity: remoteIdentity, manual: manual)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .updated,
+                    summary: applied.summary,
+                    detail: "文件已接收就绪 · SHA256 \(applied.hash.prefix(12))",
+                    errorMessage: nil
+                )
+            } else if dto.type == .group {
+                guard config.syncMultiFile || manual else {
+                    recoverConnectionStateIfNeeded(reloadWidget: false)
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: "已关闭多文件自动同步",
+                        errorMessage: nil
+                    )
+                    return
+                }
+                if let remoteSize = dto.size, remoteSize > config.maxFileSizeBytes {
+                    lastSyncedIdentityKey = remoteIdentity
+                    let msg = "文件组超出上限 (\(CryptoHelper.formatByteSize(remoteSize)) > \(config.maxFileSizeMB) MB)"
+                    recordLivePull(
+                        manual: manual,
+                        outcome: .skipped,
+                        summary: Self.describeRemoteDto(dto),
+                        detail: msg,
+                        errorMessage: nil
+                    )
+                    appendLog(direction: "• 系统", summary: "已跳过接收文件组：\(msg)")
+                    return
+                }
+                let applied = try await applyRemoteGroupProfile(dto, remoteIdentity: remoteIdentity, manual: manual)
+                recordLivePull(
+                    manual: manual,
+                    outcome: .updated,
+                    summary: applied.summary,
+                    detail: "文件组已接收就绪 · SHA256 \(applied.hash.prefix(12))",
+                    errorMessage: nil
+                )
             } else {
-                // 非文本/图片类型（如 PC 端复制的压缩包或普通非图片文件），记录识别但不覆盖剪贴板
                 lastSyncedIdentityKey = remoteIdentity
                 recoverConnectionStateIfNeeded(reloadWidget: false)
-                let skippedSummary = "远端为 \(dto.type.rawValue) 类型 (\(dto.text))"
+                let skippedSummary = "远端为未知类型 \(dto.type.rawValue) (\(dto.text))"
                 recordLivePull(
                     manual: manual,
                     outcome: .skipped,
                     summary: skippedSummary,
-                    detail: "当前仅同步文本与图片",
+                    detail: "不支持的同步类型",
                     errorMessage: nil
                 )
-                if manual {
-                    appendLog(direction: "• 系统", summary: "远端当前为 \(dto.type.rawValue) 文件 (\(dto.text))，已跳过")
-                }
             }
         } catch {
             let errText = error.localizedDescription
@@ -498,8 +824,9 @@ final class SyncEngine: ObservableObject {
         let verifiedHash: String
 
         if dto.hasData, let dataName = dto.dataName, !dataName.isEmpty {
-            // 电脑端发来的 >10240 字长文本附件：下载 .txt 校验 SHA-256 后作为纯文本写入 iPad 剪贴板
-            let fileData = try await webDavClient.getTransferFile(fileName: dataName)
+            let fileData = try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.getTransferFile(fileName: dataName)
+            }
             let actualHash = CryptoHelper.sha256UpperHex(fileData)
             let expectedFileHash = dto.transferDataHash ?? dto.hash
             if !expectedFileHash.isEmpty && !CryptoHelper.sha256Equal(actualHash, expectedFileHash) {
@@ -519,6 +846,15 @@ final class SyncEngine: ObservableObject {
         _ = SCTPasteboardMonitor.shared().writeTextSilently(finalText)
         lastSyncedIdentityKey = remoteIdentity
 
+        if config.enableHistory {
+            HistoryStore.shared.addTextRecord(
+                text: finalText,
+                hash: verifiedHash,
+                direction: "↓ 下载",
+                maxCount: config.clampedMaxHistoryCount
+            )
+        }
+
         let snippet = Self.makeSummary(fromText: finalText)
         markSyncSuccess(direction: "↓ 下载", summary: snippet, hash: verifiedHash, isUpload: false)
         return (snippet, verifiedHash)
@@ -529,19 +865,19 @@ final class SyncEngine: ObservableObject {
         guard let dataName = dto.dataName, !dataName.isEmpty else {
             throw WebDavError.emptyData
         }
-        let imgData = try await webDavClient.getTransferFile(fileName: dataName)
+        let imgData = try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+            try await self.webDavClient.getTransferFile(fileName: dataName)
+        }
         guard !imgData.isEmpty else {
             throw WebDavError.emptyData
         }
 
         let actualContentHash = CryptoHelper.sha256UpperHex(imgData)
-        // 1. 校验 TransferDataHash（若远端携带）
         if let expectedTransferHash = dto.transferDataHash, !expectedTransferHash.isEmpty {
             if !CryptoHelper.sha256Equal(actualContentHash, expectedTransferHash) {
                 throw WebDavError.hashMismatch(expected: expectedTransferHash, actual: actualContentHash)
             }
         }
-        // 2. 校验组合语义哈希 Profile.Hash = SHA256("fileName|contentHash")
         let actualProfileHash = CryptoHelper.combineFileProfileHash(fileName: dataName, contentHashUpper: actualContentHash)
         if !dto.hash.isEmpty && !CryptoHelper.sha256Equal(actualProfileHash, dto.hash) {
             throw WebDavError.hashMismatch(expected: dto.hash, actual: actualProfileHash)
@@ -553,10 +889,212 @@ final class SyncEngine: ObservableObject {
         }
 
         lastSyncedIdentityKey = remoteIdentity
-        let sizeKB = String(format: "%.1f KB", Double(imgData.count) / 1024.0)
-        let summary = "[图片] \(dataName) (\(sizeKB))"
+
+        if config.enableHistory {
+            let safeName = ZipArchiveHelper.sanitizedFileName(dataName, fallback: "Image_\(actualContentHash.prefix(12)).png")
+            let tempURL = SharedContainer.tempTransferDirURL.appendingPathComponent("dl_\(UUID().uuidString)_\(safeName)")
+            do {
+                try imgData.write(to: tempURL, options: .atomic)
+                _ = try HistoryStore.shared.addFileBasedRecord(
+                    type: .image,
+                    hash: actualProfileHash,
+                    transferDataHash: actualContentHash,
+                    displayText: safeName,
+                    fileName: safeName,
+                    sourceFileURL: tempURL,
+                    moveSource: true,
+                    direction: "↓ 下载",
+                    maxCount: config.clampedMaxHistoryCount
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        let sizeStr = CryptoHelper.formatByteSize(Int64(imgData.count))
+        let summary = "[图片] \(dataName) (\(sizeStr))"
         markSyncSuccess(direction: "↓ 下载", summary: summary, hash: actualProfileHash, isUpload: false)
         return (summary, actualProfileHash)
+    }
+
+    @discardableResult
+    private func applyRemoteFileProfile(_ dto: ProfileDto, remoteIdentity: String, manual: Bool) async throws -> (summary: String, hash: String) {
+        let rawName = dto.dataName ?? dto.text
+        let safeFileName = ZipArchiveHelper.sanitizedFileName(rawName, fallback: "received_file")
+        guard let remoteDataName = dto.dataName, !remoteDataName.isEmpty else {
+            throw WebDavError.emptyData
+        }
+
+        let tempURL = SharedContainer.tempTransferDirURL.appendingPathComponent("dl_\(UUID().uuidString)_\(safeFileName)")
+        defer {
+            if FileManager.default.fileExists(atPath: tempURL.path) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+            try await self.webDavClient.downloadTransferFile(fileName: remoteDataName, to: tempURL)
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard actualSize > 0 else {
+            throw WebDavError.emptyData
+        }
+
+        if actualSize > config.maxFileSizeBytes {
+            lastSyncedIdentityKey = remoteIdentity
+            let msg = "下载的文件 \(safeFileName) (\(CryptoHelper.formatByteSize(actualSize))) 超出上限 \(config.maxFileSizeMB) MB，已拒绝保存"
+            throw WebDavError.httpStatus(-3, msg)
+        }
+
+        let actualContentHash = try CryptoHelper.sha256UpperHex(fileURL: tempURL)
+        if let expectedTransfer = dto.transferDataHash, !expectedTransfer.isEmpty {
+            if !CryptoHelper.sha256Equal(actualContentHash, expectedTransfer) {
+                throw WebDavError.hashMismatch(expected: expectedTransfer, actual: actualContentHash)
+            }
+        }
+        let actualProfileHash = CryptoHelper.combineFileProfileHash(fileName: remoteDataName, contentHashUpper: actualContentHash)
+        if !dto.hash.isEmpty && !CryptoHelper.sha256Equal(actualProfileHash, dto.hash) {
+            throw WebDavError.hashMismatch(expected: dto.hash, actual: actualProfileHash)
+        }
+
+        // 落盘：开启历史记录则直接迁入 history/items/<id>/ 并触发 maxCount 裁剪；关闭历史则写入 received_temp
+        var savedRecordID: String?
+        var savedTempDirID: String?
+        let persistedURL: URL
+
+        if config.enableHistory {
+            let record = try HistoryStore.shared.addFileBasedRecord(
+                type: .file,
+                hash: actualProfileHash,
+                transferDataHash: actualContentHash,
+                displayText: safeFileName,
+                fileName: safeFileName,
+                sourceFileURL: tempURL,
+                moveSource: true,
+                direction: "↓ 下载",
+                maxCount: config.clampedMaxHistoryCount
+            )
+            savedRecordID = record.id
+            persistedURL = record.localFileURL ?? tempURL
+        } else {
+            let tmp = try HistoryStore.shared.storeTemporaryReceivedFile(sourceFileURL: tempURL, fileName: safeFileName)
+            savedTempDirID = tmp.tempDirID
+            persistedURL = tmp.savedFileURL
+        }
+
+        lastSyncedIdentityKey = remoteIdentity
+        let sizeStr = CryptoHelper.formatByteSize(actualSize)
+        let summary = "[文件] \(safeFileName) (\(sizeStr))"
+        markSyncSuccess(direction: "↓ 下载", summary: summary, hash: actualProfileHash, isUpload: false)
+
+        if config.notifyOnFileDownloaded || manual {
+            presentReceivedFileBanner(
+                title: "已接收同步文件",
+                subtitle: "\(safeFileName) · \(sizeStr)",
+                symbolName: Self.symbolName(forFileName: safeFileName, isGroup: false),
+                recordID: savedRecordID,
+                tempDirID: savedTempDirID,
+                fileURL: persistedURL,
+                displayName: safeFileName
+            )
+        }
+
+        return (summary, actualProfileHash)
+    }
+
+    @discardableResult
+    private func applyRemoteGroupProfile(_ dto: ProfileDto, remoteIdentity: String, manual: Bool) async throws -> (summary: String, hash: String) {
+        guard let remoteZipName = dto.dataName, !remoteZipName.isEmpty else {
+            throw WebDavError.emptyData
+        }
+        let safeZipName = ZipArchiveHelper.sanitizedFileName(remoteZipName, fallback: "SyncFiles.zip")
+
+        let tempURL = SharedContainer.tempTransferDirURL.appendingPathComponent("dl_\(UUID().uuidString)_\(safeZipName)")
+        defer {
+            if FileManager.default.fileExists(atPath: tempURL.path) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+            try await self.webDavClient.downloadTransferFile(fileName: remoteZipName, to: tempURL)
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+        let actualZipSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard actualZipSize > 0 else {
+            throw WebDavError.emptyData
+        }
+
+        if actualZipSize > config.maxFileSizeBytes {
+            lastSyncedIdentityKey = remoteIdentity
+            let msg = "下载的文件组压缩包 (\(CryptoHelper.formatByteSize(actualZipSize))) 超出上限 \(config.maxFileSizeMB) MB，已拒绝保存"
+            throw WebDavError.httpStatus(-3, msg)
+        }
+
+        let actualTransferHash = try CryptoHelper.sha256UpperHex(fileURL: tempURL)
+        if let expectedTransfer = dto.transferDataHash, !expectedTransfer.isEmpty {
+            if !CryptoHelper.sha256Equal(actualTransferHash, expectedTransfer) {
+                throw WebDavError.hashMismatch(expected: expectedTransfer, actual: actualTransferHash)
+            }
+        }
+
+        let itemNames = dto.text
+            .components(separatedBy: CharacterSet.newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let finalHash = dto.hash.isEmpty ? actualTransferHash : dto.hash.uppercased()
+        let displayText = itemNames.isEmpty ? safeZipName : itemNames.joined(separator: "\n")
+
+        var savedRecordID: String?
+        var savedTempDirID: String?
+        let persistedURL: URL
+
+        if config.enableHistory {
+            let record = try HistoryStore.shared.addFileBasedRecord(
+                type: .group,
+                hash: finalHash,
+                transferDataHash: actualTransferHash,
+                displayText: displayText,
+                fileName: safeZipName,
+                sourceFileURL: tempURL,
+                moveSource: true,
+                groupFileNames: itemNames.isEmpty ? [safeZipName] : itemNames,
+                direction: "↓ 下载",
+                maxCount: config.clampedMaxHistoryCount
+            )
+            savedRecordID = record.id
+            persistedURL = record.localFileURL ?? tempURL
+        } else {
+            let tmp = try HistoryStore.shared.storeTemporaryReceivedFile(sourceFileURL: tempURL, fileName: safeZipName)
+            savedTempDirID = tmp.tempDirID
+            persistedURL = tmp.savedFileURL
+        }
+
+        lastSyncedIdentityKey = remoteIdentity
+        let sizeStr = CryptoHelper.formatByteSize(actualZipSize)
+        let countLabel = itemNames.isEmpty ? safeZipName : "\(itemNames.count) 个项目 (\(itemNames.prefix(2).joined(separator: ", ")))"
+        let summary = "[文件组] \(countLabel) · \(sizeStr)"
+        markSyncSuccess(direction: "↓ 下载", summary: summary, hash: finalHash, isUpload: false)
+
+        if config.notifyOnFileDownloaded || manual {
+            let bannerSub = itemNames.isEmpty
+                ? "\(safeZipName) · \(sizeStr)"
+                : "\(itemNames.count) 个文件 · \(itemNames.first ?? safeZipName) · \(sizeStr)"
+            presentReceivedFileBanner(
+                title: "已接收同步文件组",
+                subtitle: bannerSub,
+                symbolName: Self.symbolName(forFileName: safeZipName, isGroup: true),
+                recordID: savedRecordID,
+                tempDirID: savedTempDirID,
+                fileURL: persistedURL,
+                displayName: countLabel
+            )
+        }
+
+        return (summary, finalHash)
     }
 
     private func isAlreadyMatchingLocalPasteboard(_ dto: ProfileDto) -> Bool {
@@ -574,6 +1112,272 @@ final class SyncEngine: ObservableObject {
             return CryptoHelper.sha256Equal(combined, dto.hash)
         }
         return false
+    }
+
+    // MARK: - CopyLog 风格顶部文件弹窗 + 删除/分享闭环
+
+    private func presentReceivedFileBanner(
+        title: String,
+        subtitle: String,
+        symbolName: String,
+        recordID: String?,
+        tempDirID: String?,
+        fileURL: URL,
+        displayName: String
+    ) {
+        let duration = TimeInterval(config.notificationDurationSeconds)
+        SCTFileToastBanner.shared().show(
+            title: title,
+            subtitle: subtitle,
+            symbolName: symbolName,
+            durationSeconds: duration,
+            onShare: { [weak self] in
+                Task { @MainActor in
+                    self?.requestShareItems([fileURL])
+                }
+            },
+            onDelete: { [weak self] in
+                Task { @MainActor in
+                    self?.deleteReceivedFile(
+                        recordID: recordID,
+                        tempDirID: tempDirID,
+                        fileURL: fileURL,
+                        displayName: displayName
+                    )
+                }
+            }
+        )
+    }
+
+    /// 点击弹窗右上角「删除」按钮：同步删除磁盘文件与历史记录，并保持 lastSyncedIdentityKey 防止被下一轮自动拉取重新下载
+    func deleteReceivedFile(
+        recordID: String?,
+        tempDirID: String?,
+        fileURL: URL,
+        displayName: String
+    ) {
+        if let rid = recordID, !rid.isEmpty {
+            HistoryStore.shared.deleteRecord(id: rid)
+        }
+        if let tid = tempDirID, !tid.isEmpty {
+            HistoryStore.shared.removeTemporaryReceivedDir(tempDirID: tid)
+        }
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+        appendLog(direction: "• 系统", summary: "已删除接收的文件：\(displayName)")
+        persistStatus(reloadWidget: false)
+    }
+
+    func showPreviewFileBanner() {
+        let hasValidFile = config.syncSingleFile
+        SCTFileToastBanner.shared().show(
+            title: "已接收同步文件（预览）",
+            subtitle: hasValidFile ? "SyncClipboard_Demo.pdf · 2.4 MB" : "当前已关闭单文件自动接收",
+            symbolName: "doc.richtext.fill",
+            durationSeconds: TimeInterval(max(4, config.notificationDurationSeconds)),
+            onShare: { [weak self] in
+                Task { @MainActor in
+                    self?.requestShareItems(["SyncClipboard TS 顶部弹窗分享按钮预览"])
+                }
+            },
+            onDelete: { [weak self] in
+                Task { @MainActor in
+                    self?.appendLog(direction: "• 系统", summary: "已触发顶部弹窗「删除」预览操作")
+                    self?.persistStatus(reloadWidget: false)
+                }
+            }
+        )
+    }
+
+    func requestShareItems(_ items: [Any]) {
+        guard !items.isEmpty else { return }
+
+        // 若包含文件 URL，先确认文件在磁盘真实存在
+        for item in items {
+            if let url = item as? URL, url.isFileURL, !FileManager.default.fileExists(atPath: url.path) {
+                markSyncError("文件已被删除或不存在，无法分享：\(url.lastPathComponent)")
+                return
+            }
+        }
+
+        if UIApplication.shared.applicationState == .active, canFindForegroundPresenter() {
+            presentActivityController(items: items)
+        } else {
+            // 当前处于后台，先暂存待分享条目并主动拉起应用前台，前台激活后立即弹系统分享面板
+            pendingShareItems = items
+            SCTKeepAliveRuntime.shared().activateAppToForeground { [weak self] ok in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    if ok {
+                        try? await Task.sleep(nanoseconds: 180_000_000)
+                        self.consumePendingShareIfNeeded()
+                    }
+                }
+            }
+        }
+    }
+
+    func consumePendingShareIfNeeded() {
+        guard UIApplication.shared.applicationState == .active,
+              let items = pendingShareItems, !items.isEmpty,
+              canFindForegroundPresenter() else {
+            return
+        }
+        pendingShareItems = nil
+        presentActivityController(items: items)
+    }
+
+    private func canFindForegroundPresenter() -> Bool {
+        topMostPresenterViewController() != nil
+    }
+
+    private func topMostPresenterViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        guard let ws = activeScene else { return nil }
+        let keyWin = ws.windows.first { $0.isKeyWindow && !$0.isHidden } ?? ws.windows.first { !$0.isHidden }
+        guard var top = keyWin?.rootViewController else { return nil }
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top
+    }
+
+    private func presentActivityController(items: [Any]) {
+        guard let presenter = topMostPresenterViewController() else {
+            pendingShareItems = items
+            return
+        }
+        let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = activityVC.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: max(60.0, presenter.view.safeAreaInsets.top + 32.0),
+                width: 1,
+                height: 1
+            )
+            popover.permittedArrowDirections = [.up]
+        }
+        presenter.present(activityVC, animated: true)
+    }
+
+    // MARK: - 历史记录快捷操作（复制 / 重传 / 分享 / 删除）
+
+    func copyHistoryRecordToClipboard(_ record: ClipboardHistoryRecord) -> Bool {
+        switch record.type {
+        case .text:
+            let full = HistoryStore.shared.readFullText(for: record)
+            let ok = SCTPasteboardMonitor.shared().writeTextSilently(full)
+            if ok {
+                appendLog(direction: "• 系统", summary: "已从历史记录复制文本到剪贴板")
+            }
+            return ok
+        case .image:
+            guard let url = record.localFileURL,
+                  let data = try? Data(contentsOf: url) else {
+                markSyncError("历史图片文件已不存在")
+                return false
+            }
+            let ok = SCTPasteboardMonitor.shared().writeImageDataSilently(data)
+            if ok {
+                appendLog(direction: "• 系统", summary: "已从历史记录复制图片到剪贴板")
+            }
+            return ok
+        case .file, .group:
+            guard let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) else {
+                markSyncError("历史文件已不存在")
+                return false
+            }
+            requestShareItems([url])
+            return true
+        }
+    }
+
+    func shareHistoryRecord(_ record: ClipboardHistoryRecord) {
+        switch record.type {
+        case .text:
+            let full = HistoryStore.shared.readFullText(for: record)
+            requestShareItems([full])
+        case .image:
+            if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path),
+               let img = UIImage(contentsOfFile: url.path) {
+                requestShareItems([img, url])
+            } else {
+                markSyncError("历史图片文件已不存在")
+            }
+        case .file, .group:
+            if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) {
+                requestShareItems([url])
+            } else {
+                markSyncError("历史文件已不存在")
+            }
+        }
+    }
+
+    func reuploadHistoryRecord(_ record: ClipboardHistoryRecord) async {
+        guard config.isConfigured else {
+            markSyncError("请先配置 WebDAV 地址")
+            return
+        }
+        switch record.type {
+        case .text:
+            let full = HistoryStore.shared.readFullText(for: record)
+            await uploadTextProfile(full, force: true)
+        case .image:
+            guard let url = record.localFileURL,
+                  let data = try? Data(contentsOf: url) else {
+                markSyncError("历史图片文件已丢失，无法重传")
+                return
+            }
+            await uploadImageProfile(data, force: true)
+        case .file:
+            guard let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) else {
+                markSyncError("历史文件已丢失，无法重传")
+                return
+            }
+            await uploadSingleFileProfile(fileURL: url, force: true)
+        case .group:
+            guard let zipURL = record.localFileURL, FileManager.default.fileExists(atPath: zipURL.path) else {
+                markSyncError("历史文件组归档已丢失，无法重传")
+                return
+            }
+            await reuploadGroupArchiveRecord(record, zipURL: zipURL)
+        }
+    }
+
+    private func reuploadGroupArchiveRecord(_ record: ClipboardHistoryRecord, zipURL: URL) async {
+        let zipName = record.fileName ?? zipURL.lastPathComponent
+        do {
+            try await cleanupPreviousRemoteFilesIfNeeded()
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putTransferFile(fileName: zipName, fromFile: zipURL)
+            }
+            let transferHash: String
+            if let existingTransfer = record.transferDataHash, !existingTransfer.isEmpty {
+                transferHash = existingTransfer
+            } else {
+                transferHash = try CryptoHelper.sha256UpperHex(fileURL: zipURL)
+            }
+            let dto = ProfileDto(
+                type: .group,
+                hash: record.hash,
+                text: record.text,
+                hasData: true,
+                dataName: zipName,
+                transferDataHash: transferHash,
+                size: record.sizeBytes,
+                syncedAt: ProfileDto.iso8601Now()
+            )
+            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await self.webDavClient.putProfileDto(dto)
+            }
+            lastSyncedIdentityKey = record.identityKey
+            markSyncSuccess(direction: "↑ 上传", summary: "[文件组] 重传 \(zipName)", hash: record.hash, isUpload: true)
+        } catch {
+            markSyncError("重传文件组失败：\(error.localizedDescription)")
+        }
     }
 
     // MARK: - 测试连接与状态记录
@@ -643,6 +1447,27 @@ final class SyncEngine: ObservableObject {
         }
     }
 
+    private static func symbolName(forFileName name: String, isGroup: Bool) -> String {
+        if isGroup { return "folder.fill" }
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz":
+            return "doc.zipper"
+        case "pdf", "doc", "docx", "rtf", "pages":
+            return "doc.richtext.fill"
+        case "txt", "md", "log", "json", "xml", "yml", "yaml", "csv":
+            return "doc.text.fill"
+        case "mp3", "wav", "m4a", "flac", "aac", "ogg":
+            return "music.note"
+        case "mp4", "mov", "mkv", "avi", "webm":
+            return "film.fill"
+        case "ipa", "tipa", "deb", "apk", "exe", "dmg", "msi":
+            return "shippingbox.fill"
+        default:
+            return "doc.fill"
+        }
+    }
+
     private static func describeRemoteDto(_ dto: ProfileDto) -> String {
         if dto.type == .text {
             if dto.hasData, let dataName = dto.dataName, !dataName.isEmpty {
@@ -654,10 +1479,24 @@ final class SyncEngine: ObservableObject {
         if dto.effectiveIsImage {
             let name = dto.dataName ?? (dto.text.isEmpty ? "Image" : dto.text)
             if let size = dto.size, size > 0 {
-                let sizeKB = String(format: "%.1f KB", Double(size) / 1024.0)
-                return "[图片] \(name) (\(sizeKB))"
+                return "[图片] \(name) (\(CryptoHelper.formatByteSize(size)))"
             }
             return "[图片] \(name)"
+        }
+        if dto.type == .file {
+            let name = dto.dataName ?? (dto.text.isEmpty ? "File" : dto.text)
+            if let size = dto.size, size > 0 {
+                return "[文件] \(name) (\(CryptoHelper.formatByteSize(size)))"
+            }
+            return "[文件] \(name)"
+        }
+        if dto.type == .group {
+            let items = dto.text.components(separatedBy: CharacterSet.newlines).filter { !$0.isEmpty }
+            let countDesc = items.isEmpty ? (dto.dataName ?? "文件组") : "\(items.count) 个文件"
+            if let size = dto.size, size > 0 {
+                return "[文件组] \(countDesc) (\(CryptoHelper.formatByteSize(size)))"
+            }
+            return "[文件组] \(countDesc)"
         }
         return "[\(dto.type.rawValue)] \(dto.text)"
     }
