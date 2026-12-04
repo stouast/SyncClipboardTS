@@ -44,8 +44,13 @@ final class SyncEngine: ObservableObject {
     /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环与删除后重复拉取
     private var lastSyncedIdentityKey: String = ""
 
-    /// 后台点击顶部弹窗「分享」时暂存待分享条目，唤醒前台后立刻弹出系统分享面板
-    private var pendingShareItems: [Any]?
+    private struct PendingSharePayload {
+        let items: [Any]
+        let cleanupDirs: [URL]
+    }
+
+    /// 全局悬浮分享失败降级时暂存待分享条目，唤醒前台后立刻弹出系统分享面板
+    private var pendingSharePayload: PendingSharePayload?
 
     private var commandNotifyToken: Int32 = -1
     private var configNotifyToken: Int32 = -1
@@ -63,6 +68,7 @@ final class SyncEngine: ObservableObject {
     }
 
     func start() {
+        clearAllShareStagingDirs()
         applyRuntimeSettings()
         HistoryStore.shared.enforceMaxCount(config.clampedMaxHistoryCount)
         registerDarwinListeners()
@@ -1201,18 +1207,34 @@ final class SyncEngine: ObservableObject {
             }
         }
 
+        let staged = prepareShareItems(items)
+
         if UIApplication.shared.applicationState == .active, canFindForegroundPresenter() {
-            presentActivityController(items: items)
-        } else {
-            // 当前处于后台，先暂存待分享条目并主动拉起应用前台，前台激活后立即弹系统分享面板
-            pendingShareItems = items
-            SCTKeepAliveRuntime.shared().activateAppToForeground { [weak self] ok in
-                Task { @MainActor in
-                    guard let self = self else { return }
-                    if ok {
-                        try? await Task.sleep(nanoseconds: 180_000_000)
-                        self.consumePendingShareIfNeeded()
-                    }
+            presentActivityController(items: staged.items, cleanupDirs: staged.cleanupDirs)
+            return
+        }
+
+        // 当前处于后台：直接在当前屏幕上通过全局悬浮分享窗弹出系统分享菜单，不跳转回主程序
+        let presentedGlobally = SCTGlobalSharePresenter.shared().present(items: staged.items) { [weak self] _ in
+            Task { @MainActor in
+                self?.cleanupShareStagingDirs(staged.cleanupDirs)
+            }
+        }
+        if presentedGlobally {
+            return
+        }
+
+        // 极端降级兜底（例如锁屏或无法建立悬浮窗口）：暂存条目并拉起前台后弹出
+        if let oldPayload = pendingSharePayload {
+            cleanupShareStagingDirs(oldPayload.cleanupDirs)
+        }
+        pendingSharePayload = PendingSharePayload(items: staged.items, cleanupDirs: staged.cleanupDirs)
+        SCTKeepAliveRuntime.shared().activateAppToForeground { [weak self] ok in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if ok {
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    self.consumePendingShareIfNeeded()
                 }
             }
         }
@@ -1220,12 +1242,12 @@ final class SyncEngine: ObservableObject {
 
     func consumePendingShareIfNeeded() {
         guard UIApplication.shared.applicationState == .active,
-              let items = pendingShareItems, !items.isEmpty,
+              let payload = pendingSharePayload, !payload.items.isEmpty,
               canFindForegroundPresenter() else {
             return
         }
-        pendingShareItems = nil
-        presentActivityController(items: items)
+        pendingSharePayload = nil
+        presentActivityController(items: payload.items, cleanupDirs: payload.cleanupDirs)
     }
 
     private func canFindForegroundPresenter() -> Bool {
@@ -1234,22 +1256,56 @@ final class SyncEngine: ObservableObject {
 
     private func topMostPresenterViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
-        guard let ws = activeScene else { return nil }
-        let keyWin = ws.windows.first { $0.isKeyWindow && !$0.isHidden } ?? ws.windows.first { !$0.isHidden }
+        guard let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return nil
+        }
+        let keyWin = activeScene.windows.first { $0.isKeyWindow && !$0.isHidden }
+            ?? activeScene.windows.first { !$0.isHidden }
         guard var top = keyWin?.rootViewController else { return nil }
-        while let presented = top.presentedViewController {
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
             top = presented
+        }
+        guard top.view.window != nil, !top.isBeingDismissed else {
+            return nil
         }
         return top
     }
 
-    private func presentActivityController(items: [Any]) {
+    private func presentActivityController(items: [Any], cleanupDirs: [URL]) {
         guard let presenter = topMostPresenterViewController() else {
-            pendingShareItems = items
+            if let oldPayload = pendingSharePayload {
+                cleanupShareStagingDirs(oldPayload.cleanupDirs)
+            }
+            pendingSharePayload = PendingSharePayload(items: items, cleanupDirs: cleanupDirs)
             return
         }
+
+        // 若已有系统分享面板正在展示，先安全收起并在完成回调中弹出新的分享面板
+        if let existingActivity = presenter as? UIActivityViewController,
+           let parent = existingActivity.presentingViewController {
+            existingActivity.dismiss(animated: false) { [weak self, weak parent] in
+                Task { @MainActor in
+                    guard let self = self else { return }
+                    guard let target = parent, target.view.window != nil, !target.isBeingDismissed else {
+                        self.cleanupShareStagingDirs(cleanupDirs)
+                        return
+                    }
+                    self.presentActivityController(items: items, cleanupDirs: cleanupDirs, on: target)
+                }
+            }
+            return
+        }
+
+        presentActivityController(items: items, cleanupDirs: cleanupDirs, on: presenter)
+    }
+
+    private func presentActivityController(items: [Any], cleanupDirs: [URL], on presenter: UIViewController) {
         let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        activityVC.completionWithItemsHandler = { [weak self] _, _, _, _ in
+            Task { @MainActor in
+                self?.cleanupShareStagingDirs(cleanupDirs)
+            }
+        }
         if let popover = activityVC.popoverPresentationController {
             popover.sourceView = presenter.view
             popover.sourceRect = CGRect(
@@ -1261,6 +1317,55 @@ final class SyncEngine: ObservableObject {
             popover.permittedArrowDirections = [.up]
         }
         presenter.present(activityVC, animated: true)
+    }
+
+    private static var shareStagingRootURL: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("sct_share", isDirectory: true)
+    }
+
+    private func prepareShareItems(_ items: [Any]) -> (items: [Any], cleanupDirs: [URL]) {
+        let fm = FileManager.default
+        var prepared: [Any] = []
+        var cleanupDirs: [URL] = []
+
+        for item in items {
+            guard let url = item as? URL, url.isFileURL else {
+                prepared.append(item)
+                continue
+            }
+
+            let sessionDir = Self.shareStagingRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let stagedURL = sessionDir.appendingPathComponent(url.lastPathComponent)
+            do {
+                try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+                do {
+                    try fm.linkItem(at: url, to: stagedURL)
+                } catch {
+                    try fm.copyItem(at: url, to: stagedURL)
+                }
+                prepared.append(stagedURL)
+                cleanupDirs.append(sessionDir)
+            } catch {
+                try? fm.removeItem(at: sessionDir)
+                prepared.append(url)
+            }
+        }
+
+        return (prepared, cleanupDirs)
+    }
+
+    private func cleanupShareStagingDirs(_ dirs: [URL]) {
+        let fm = FileManager.default
+        for dir in dirs where fm.fileExists(atPath: dir.path) {
+            try? fm.removeItem(at: dir)
+        }
+    }
+
+    private func clearAllShareStagingDirs() {
+        let root = Self.shareStagingRootURL
+        if FileManager.default.fileExists(atPath: root.path) {
+            try? FileManager.default.removeItem(at: root)
+        }
     }
 
     // MARK: - 历史记录快捷操作（复制 / 重传 / 分享 / 删除）
