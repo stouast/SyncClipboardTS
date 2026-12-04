@@ -9,6 +9,20 @@
 - (CGRect)_referenceBounds;
 @end
 
+@interface UIWindow (SCTGlobalShareRotationPrivate)
+- (void)_rotateWindowToOrientation:(UIInterfaceOrientation)orientation
+                   updateStatusBar:(BOOL)updateStatusBar
+                          duration:(double)duration
+                     skipCallbacks:(BOOL)skipCallbacks;
+- (void)_setRotatableViewOrientation:(UIInterfaceOrientation)orientation
+                     updateStatusBar:(BOOL)updateStatusBar
+                            duration:(double)duration
+                               force:(BOOL)force;
+- (void)_setWindowInterfaceOrientation:(UIInterfaceOrientation)orientation;
+- (UIInterfaceOrientation)_windowInterfaceOrientation;
+- (void)_updateTransformLayer;
+@end
+
 @protocol SCTShareRootSceneWindowInitProtocol <NSObject>
 - (instancetype)initWithDisplayConfiguration:(id)displayConfig;
 @end
@@ -56,6 +70,7 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
 }
 
 @interface SCTGlobalShareRootViewController : UIViewController <UIPopoverPresentationControllerDelegate, UIAdaptivePresentationControllerDelegate>
+@property (nonatomic, assign) UIInterfaceOrientation targetOrientation;
 @property (nonatomic, copy, nullable) void (^onDismissRequested)(void);
 @end
 
@@ -96,6 +111,16 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
     return UIInterfaceOrientationMaskAll;
+}
+
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    if (self.targetOrientation == UIInterfaceOrientationPortrait ||
+        self.targetOrientation == UIInterfaceOrientationPortraitUpsideDown ||
+        self.targetOrientation == UIInterfaceOrientationLandscapeLeft ||
+        self.targetOrientation == UIInterfaceOrientationLandscapeRight) {
+        return self.targetOrientation;
+    }
+    return UIInterfaceOrientationPortrait;
 }
 
 - (void)popoverPresentationControllerDidDismissPopover:(UIPopoverPresentationController *)popoverPresentationController {
@@ -192,7 +217,15 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (!strongSelf) return;
-                strongSelf.currentOrientation = ori;
+                if (strongSelf.currentOrientation != ori) {
+                    strongSelf.currentOrientation = ori;
+                    if (strongSelf.shareWindow) {
+                        [strongSelf applyInterfaceOrientation:ori
+                                                     toWindow:strongSelf.shareWindow
+                                           rootViewController:strongSelf.shareRootVC
+                                                     animated:YES];
+                    }
+                }
             });
         }];
     }
@@ -252,7 +285,61 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
     return UIInterfaceOrientationPortrait;
 }
 
-#pragma mark - 公开展示与关闭接口
+#pragma mark - 原生窗口旋转与公开展示/关闭接口
+
+- (void)applyInterfaceOrientation:(UIInterfaceOrientation)ori
+                         toWindow:(UIWindow *)win
+               rootViewController:(nullable SCTGlobalShareRootViewController *)rootVC
+                         animated:(BOOL)animated {
+    if (!win) return;
+
+    UIInterfaceOrientation validOri = ori;
+    if (validOri != UIInterfaceOrientationPortrait &&
+        validOri != UIInterfaceOrientationPortraitUpsideDown &&
+        validOri != UIInterfaceOrientationLandscapeLeft &&
+        validOri != UIInterfaceOrientationLandscapeRight) {
+        validOri = UIInterfaceOrientationPortrait;
+    }
+
+    rootVC.targetOrientation = validOri;
+    double duration = animated ? 0.25 : 0.0;
+
+    void (^applyBlock)(void) = ^{
+        if ([win respondsToSelector:@selector(_rotateWindowToOrientation:updateStatusBar:duration:skipCallbacks:)]) {
+            [win _rotateWindowToOrientation:validOri updateStatusBar:NO duration:duration skipCallbacks:NO];
+        }
+
+        BOOL needsFallback = YES;
+        if ([win respondsToSelector:@selector(_windowInterfaceOrientation)]) {
+            needsFallback = ([win _windowInterfaceOrientation] != validOri);
+        }
+
+        if (needsFallback && [win respondsToSelector:@selector(_setRotatableViewOrientation:updateStatusBar:duration:force:)]) {
+            [win _setRotatableViewOrientation:validOri updateStatusBar:NO duration:duration force:YES];
+        }
+
+        if ([win respondsToSelector:@selector(_windowInterfaceOrientation)] &&
+            [win _windowInterfaceOrientation] != validOri) {
+            if ([win respondsToSelector:@selector(_setWindowInterfaceOrientation:)]) {
+                [win _setWindowInterfaceOrientation:validOri];
+            }
+            if ([win respondsToSelector:@selector(_updateTransformLayer)]) {
+                [win _updateTransformLayer];
+            }
+        }
+
+        [win setNeedsLayout];
+        [win layoutIfNeeded];
+        [rootVC.view setNeedsLayout];
+        [rootVC.view layoutIfNeeded];
+    };
+
+    if (animated) {
+        applyBlock();
+    } else {
+        [UIView performWithoutAnimation:applyBlock];
+    }
+}
 
 - (BOOL)presentActivityItems:(NSArray *)items
                   completion:(nullable void (^)(BOOL completed))completion {
@@ -282,6 +369,9 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
         NSUInteger token = self.activeToken;
         self.completionBlock = completion;
 
+        UIInterfaceOrientation ori = [self resolveCurrentOrientation];
+        self.currentOrientation = ori;
+
         Class winCls = SCTGetOrCreateGlobalShareWindowClass();
         CGRect refBounds = [screen respondsToSelector:@selector(_referenceBounds)] ? [screen _referenceBounds] : screen.bounds;
         if (CGRectIsEmpty(refBounds)) {
@@ -306,55 +396,8 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
         win.opaque = NO;
         win.windowLevel = UIWindowLevelAlert + 50.0;
 
-        UIInterfaceOrientation ori = [self resolveCurrentOrientation];
-        self.currentOrientation = ori;
-
-        BOOL hasRefBounds = [screen respondsToSelector:@selector(_referenceBounds)];
-        CGFloat baseW = win.bounds.size.width;
-        CGFloat baseH = win.bounds.size.height;
-        BOOL isFixedRefSpace = NO;
-        if (hasRefBounds && !CGRectIsEmpty(refBounds)) {
-            isFixedRefSpace = (fabs(baseW - refBounds.size.width) < 1.0 && fabs(baseH - refBounds.size.height) < 1.0);
-        } else {
-            isFixedRefSpace = (baseW <= baseH);
-        }
-
-        CGFloat angle = 0.0;
-        CGFloat logicalW = baseW;
-        CGFloat logicalH = baseH;
-        if (isFixedRefSpace) {
-            switch (ori) {
-                case UIInterfaceOrientationPortraitUpsideDown:
-                    angle = M_PI;
-                    logicalW = baseW;
-                    logicalH = baseH;
-                    break;
-                case UIInterfaceOrientationLandscapeLeft:
-                    angle = -M_PI_2;
-                    logicalW = baseH;
-                    logicalH = baseW;
-                    break;
-                case UIInterfaceOrientationLandscapeRight:
-                    angle = M_PI_2;
-                    logicalW = baseH;
-                    logicalH = baseW;
-                    break;
-                case UIInterfaceOrientationPortrait:
-                default:
-                    angle = 0.0;
-                    logicalW = baseW;
-                    logicalH = baseH;
-                    break;
-            }
-            if (angle != 0.0) {
-                win.transform = CGAffineTransformIdentity;
-                win.bounds = CGRectMake(0.0, 0.0, logicalW, logicalH);
-                win.center = CGPointMake(baseW / 2.0, baseH / 2.0);
-                win.transform = CGAffineTransformMakeRotation(angle);
-            }
-        }
-
         SCTGlobalShareRootViewController *rootVC = [[SCTGlobalShareRootViewController alloc] init];
+        rootVC.targetOrientation = ori;
         __weak typeof(self) weakSelf = self;
         rootVC.onDismissRequested = ^{
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -367,18 +410,31 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
         self.shareRootVC = rootVC;
 
         [win makeKeyAndVisible];
-        [rootVC.view layoutIfNeeded];
+        [self applyInterfaceOrientation:ori toWindow:win rootViewController:rootVC animated:NO];
         didStart = YES;
 
-        // 在下一轮主线程 RunLoop 弹出分享菜单，确保宿主窗口与方向布局已完全生效
+        // 在下一轮主线程 RunLoop 弹出分享菜单，确保宿主窗口原生旋转与逻辑尺寸已完全生效
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (!strongSelf || strongSelf.activeToken != token) {
                 return;
             }
-            if (strongSelf.isScreenLocked || !strongSelf.shareRootVC) {
+            if (strongSelf.isScreenLocked || !strongSelf.shareRootVC || !strongSelf.shareWindow) {
                 [strongSelf cleanupForToken:token completed:NO];
                 return;
+            }
+
+            UIInterfaceOrientation latestOri = [strongSelf resolveCurrentOrientation];
+            strongSelf.currentOrientation = latestOri;
+            BOOL orientationMismatch = YES;
+            if ([strongSelf.shareWindow respondsToSelector:@selector(_windowInterfaceOrientation)]) {
+                orientationMismatch = ([strongSelf.shareWindow _windowInterfaceOrientation] != latestOri);
+            }
+            if (orientationMismatch) {
+                [strongSelf applyInterfaceOrientation:latestOri
+                                             toWindow:strongSelf.shareWindow
+                                   rootViewController:strongSelf.shareRootVC
+                                             animated:NO];
             }
 
             UIActivityViewController *activityVC = [[UIActivityViewController alloc] initWithActivityItems:itemsCopy applicationActivities:nil];
@@ -391,9 +447,10 @@ static Class SCTGetOrCreateGlobalShareWindowClass(void) {
 
             UIPopoverPresentationController *popover = activityVC.popoverPresentationController;
             if (popover) {
+                CGRect rootBounds = strongSelf.shareRootVC.view.bounds;
                 popover.sourceView = strongSelf.shareRootVC.view;
-                CGFloat topY = (ori == UIInterfaceOrientationPortrait || ori == UIInterfaceOrientationPortraitUpsideDown) ? 92.0 : 54.0;
-                popover.sourceRect = CGRectMake(logicalW / 2.0, topY, 1.0, 1.0);
+                CGFloat topY = (latestOri == UIInterfaceOrientationPortrait || latestOri == UIInterfaceOrientationPortraitUpsideDown) ? 92.0 : 54.0;
+                popover.sourceRect = CGRectMake(CGRectGetMidX(rootBounds), topY, 1.0, 1.0);
                 popover.permittedArrowDirections = UIPopoverArrowDirectionUp;
                 popover.delegate = strongSelf.shareRootVC;
             }
