@@ -686,6 +686,12 @@ struct MainDashboardView: View {
                                 otpPresetChip("英文反向") {
                                     otpTestInput = "849201 is your Instagram code. Don't share it."
                                 }
+                                otpPresetChip("长英文邮件") {
+                                    otpTestInput = "Enter this code to complete verification:\n\n098346\nNeed help? Contact us at support@ente.com."
+                                }
+                                otpPresetChip("多行邮件") {
+                                    otpTestInput = "要完成操作，请输入一次性密码(OTP)。 \n\n代码： \n252297 \n\n请勿与任何人共享此代码或转发此电子邮件。"
+                                }
                                 otpPresetChip("带横线/空格") {
                                     otpTestInput = "Your Google verification code is G-123 456"
                                 }

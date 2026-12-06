@@ -2,6 +2,7 @@ import Foundation
 import UIKit
 import WidgetKit
 import Combine
+import Network
 import UniformTypeIdentifiers
 
 enum LivePullOutcome: String, Equatable {
@@ -49,6 +50,11 @@ final class SyncEngine: ObservableObject {
     private var syncGeneration: UInt64 = 0
     private var recentBulletinIDs: [(id: String, time: TimeInterval)] = []
     private var recentOTPCodes: [(code: String, time: TimeInterval)] = []
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "com.troll.syncclipboard.netmonitor")
+    private var wasNetworkUnavailable: Bool = false
+    private var lastWidgetReloadSignature: String = ""
+    private var needsForegroundExitWidgetRefresh: Bool = false
 
     /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环与删除后重复拉取
     private var lastSyncedIdentityKey: String = ""
@@ -84,6 +90,7 @@ final class SyncEngine: ObservableObject {
         registerLifecycleListeners()
         startHeartbeatTimer()
         startPasteboardObserver()
+        startNetworkPathMonitor()
         restartPollingLoop()
 
         // 处理可能由桌面小组件唤醒时投递的待执行指令
@@ -168,6 +175,41 @@ final class SyncEngine: ObservableObject {
                 self?.consumePendingShareIfNeeded()
             }
         }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.needsForegroundExitWidgetRefresh else { return }
+                self.needsForegroundExitWidgetRefresh = false
+                WidgetCenter.shared.reloadTimelines(ofKind: AppConstants.widgetKind)
+            }
+        }
+    }
+
+    private func startNetworkPathMonitor() {
+        pathMonitor?.cancel()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if path.status == .satisfied {
+                    if self.wasNetworkUnavailable {
+                        self.wasNetworkUnavailable = false
+                        if self.config.isConfigured && self.config.syncEnabled && self.config.autoPull {
+                            try? await Task.sleep(nanoseconds: 200_000_000)
+                            await self.pullFromRemoteNow(manual: false)
+                        }
+                    }
+                } else {
+                    self.wasNetworkUnavailable = true
+                }
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
     }
 
     // MARK: - 心跳与跨进程指令监听
@@ -1705,11 +1747,12 @@ final class SyncEngine: ObservableObject {
 
     private func recoverConnectionStateIfNeeded(reloadWidget: Bool) {
         let targetState = config.syncEnabled ? "运行中" : "已暂停"
-        if status.connectionState != targetState || status.lastErrorMessage != nil {
+        let stateChanged = (status.connectionState != targetState)
+        if stateChanged || status.lastErrorMessage != nil {
             status.connectionState = targetState
             status.lastErrorMessage = nil
             SCTOverlayIndicator.shared().setWarningState(false)
-            persistStatus(reloadWidget: reloadWidget)
+            persistStatus(reloadWidget: reloadWidget || stateChanged)
         }
     }
 
@@ -1817,11 +1860,16 @@ final class SyncEngine: ObservableObject {
     }
 
     private func markSyncError(_ message: String) {
+        let stateChanged = (status.connectionState != "连接异常")
         status.connectionState = "连接异常"
         status.lastErrorMessage = message
         SCTOverlayIndicator.shared().setWarningState(true)
-        appendLog(direction: "! 错误", summary: message)
-        persistStatus(reloadWidget: true)
+        if status.recentLogs.first?.direction == "! 错误" && status.recentLogs.first?.summary == message {
+            status.recentLogs[0].timestamp = Date().timeIntervalSince1970
+        } else {
+            appendLog(direction: "! 错误", summary: message)
+        }
+        persistStatus(reloadWidget: stateChanged)
     }
 
     private func appendLog(direction: String, summary: String, detail: String? = nil) {
@@ -1837,7 +1885,12 @@ final class SyncEngine: ObservableObject {
         status.lastHeartbeat = Date().timeIntervalSince1970
         status.save()
         if reloadWidget {
-            WidgetCenter.shared.reloadAllTimelines()
+            let widgetSig = "\(status.connectionState)|\(status.lastContentSummary)|\(Int(status.lastSyncTime ?? 0))"
+            if widgetSig != lastWidgetReloadSignature {
+                lastWidgetReloadSignature = widgetSig
+                needsForegroundExitWidgetRefresh = true
+                WidgetCenter.shared.reloadTimelines(ofKind: AppConstants.widgetKind)
+            }
         }
     }
 

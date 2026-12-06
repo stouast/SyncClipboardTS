@@ -46,6 +46,7 @@ targets:
       - sdk: CryptoKit.framework
       - sdk: UniformTypeIdentifiers.framework
       - sdk: ImageIO.framework
+      - sdk: Network.framework
 
   SyncClipboardWidget:
     type: app-extension

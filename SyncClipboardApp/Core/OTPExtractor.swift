@@ -30,7 +30,8 @@ enum OTPExtractor {
         let pattern =
             "(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|动态密码|一次性密码|口令" +
             "|\\b(?:verification|security|login|auth(?:entication)?|confirm(?:ation)?|one[- ]time)\\s*(?:code|passcode|password)\\b" +
-            "|\\b(?:passcode|otp|2fa|pin\\s*code)\\b|\\bcode\\b"
+            "|\\b(?:passcode|otp|2fa|pin\\s*code)\\b|\\bcode\\b" +
+            "|\\b(?:verify\\s+your|complete\\s+verification)\\b"
         return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 
@@ -38,7 +39,8 @@ enum OTPExtractor {
         let pattern =
             "(?:验证|校验|动态|安全|确认|登录|认证|短信)码|动态密码|一次性密码" +
             "|\\b(?:verification|security|login|one[- ]time)\\s*(?:code|passcode|password)\\b" +
-            "|\\b(?:passcode|otp|2fa)\\b"
+            "|\\b(?:passcode|otp|2fa)\\b" +
+            "|\\b(?:verify\\s+your|complete\\s+verification)\\b"
         return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 
@@ -49,10 +51,10 @@ enum OTPExtractor {
 
     private static let forwardOTPRegex: NSRegularExpression = {
         let pattern =
-            "(?:(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|动态密码|一次性密码|口令" +
+            "(?:(?:验证|校验|动态|授权|安全|随机|确认|登录|认证|短信)码|代码|动态密码|一次性密码|口令" +
             "|\\b(?:verification|security|login|auth(?:entication)?|confirm(?:ation)?|one[- ]time)\\s*(?:code|passcode|password)\\b" +
             "|\\b(?:passcode|otp|2fa|pin\\s*code|code)\\b)" +
-            "[^。！？!;\\n]{0,24}?(?:G-|<#>)?" +
+            "[^。！？!;\\n]{0,48}?(?:G-|<#>)?" +
             "[\\(（\\[【\\{「《]?(?<![A-Za-z0-9])" +
             codeBodyPattern +
             "(?![A-Za-z0-9])[」\\}】\\]）\\)》]?"
@@ -70,9 +72,26 @@ enum OTPExtractor {
         return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 
+    private static let standaloneLineOTPRegex: NSRegularExpression = {
+        let pattern =
+            "(?:^|\\n)[ \\t]*(?:G-|<#>)?[\\(（\\[【\\{「《]?" +
+            codeBodyPattern +
+            "[」\\}】\\]）\\)》]?[ \\t]*(?=\\n|$)"
+        return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+
+    private static let colonFallbackOTPRegex: NSRegularExpression = {
+        let pattern =
+            "[:：]\\s*(?:G-|<#>)?[\\(（\\[【\\{「《]?(?<![A-Za-z0-9])" +
+            codeBodyPattern +
+            "(?![A-Za-z0-9])[」\\}】\\]）\\)》]?"
+        return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+
     private static let precedingNoiseRegex: NSRegularExpression = {
-        let pattern = "(?:尾号|卡号|订单号|单号|运单号|运单|致电|热线|客服|拨打|电话)\\s*[:：]?\\s*$"
-        return try! NSRegularExpression(pattern: pattern, options: [])
+        let pattern =
+            "(?:尾号|卡号|订单号|单号|运单号|运单|致电|热线|客服|拨打|电话|错误代码|故障代码|状态代码|股票代码|邮政代码|地区代码|异常代码|返回代码|响应代码|错误码|状态码|HTTP|Error)\\s*[:：]?\\s*$"
+        return try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 
     private static let followingUnitRegex: NSRegularExpression = {
@@ -182,6 +201,19 @@ enum OTPExtractor {
             return OTPExtractionResult(code: reverseCode, matchedRuleName: "反向规则（验证码在前）", rejectionReason: nil)
         }
 
+        if strongVerificationRegex.firstMatch(in: normalized, options: [], range: fullRange) != nil {
+            let linePreservedText = normalizePreservingNewlines(title: title, subtitle: subtitle, message: message)
+            let nsLineText = linePreservedText as NSString
+            let lineFullRange = NSRange(location: 0, length: nsLineText.length)
+            if let standaloneCode = matchCode(using: standaloneLineOTPRegex, in: linePreservedText, nsText: nsLineText, fullRange: lineFullRange) {
+                return OTPExtractionResult(code: standaloneCode, matchedRuleName: "独立成行规则", rejectionReason: nil)
+            }
+
+            if let colonCode = matchCode(using: colonFallbackOTPRegex, in: normalized, nsText: nsText, fullRange: fullRange) {
+                return OTPExtractionResult(code: colonCode, matchedRuleName: "强语义冒号兜底", rejectionReason: nil)
+            }
+        }
+
         return OTPExtractionResult(code: nil, matchedRuleName: nil, rejectionReason: "已检测到关键词，但未找到符合格式的验证码")
     }
 
@@ -246,7 +278,7 @@ enum OTPExtractor {
     }
 
     private static func isLikelyFalsePositive(rawCode: String, codeRange: NSRange, nsText: NSString) -> Bool {
-        let prefixStart = max(0, codeRange.location - 12)
+        let prefixStart = max(0, codeRange.location - 16)
         let prefixRange = NSRange(location: prefixStart, length: codeRange.location - prefixStart)
         let rawPrefix = nsText.substring(with: prefixRange)
         let trimmedPrefix = stripTrailingWrappersAndSpaces(rawPrefix)
@@ -289,10 +321,24 @@ enum OTPExtractor {
     }
 
     private static func normalizeText(title: String, subtitle: String, message: String) -> String {
+        normalize(title: title, subtitle: subtitle, message: message, preserveNewlines: false)
+    }
+
+    private static func normalizePreservingNewlines(title: String, subtitle: String, message: String) -> String {
+        normalize(title: title, subtitle: subtitle, message: message, preserveNewlines: true)
+    }
+
+    private static func normalize(
+        title: String,
+        subtitle: String,
+        message: String,
+        preserveNewlines: Bool
+    ) -> String {
+        let separator = preserveNewlines ? "\n" : " "
         let joined = [title, subtitle, message]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .joined(separator: " ")
+            .joined(separator: separator)
 
         guard !joined.isEmpty else { return "" }
 
@@ -301,11 +347,22 @@ enum OTPExtractor {
         scalars.reserveCapacity(capped.unicodeScalars.count)
 
         var previousWasSpace = true
+        var previousWasNewline = true
         for scalar in capped.unicodeScalars {
             if scalar.value >= 0xFF10 && scalar.value <= 0xFF19 {
                 let asciiDigit = UnicodeScalar(scalar.value - 0xFF10 + 0x30)!
                 scalars.append(asciiDigit)
                 previousWasSpace = false
+                previousWasNewline = false
+            } else if preserveNewlines && (scalar == "\n" || scalar == "\r") {
+                if !previousWasNewline {
+                    if previousWasSpace, scalars.last == " " {
+                        scalars.removeLast()
+                    }
+                    scalars.append("\n")
+                    previousWasNewline = true
+                    previousWasSpace = true
+                }
             } else if scalar == "\r" || scalar == "\n" || scalar == "\t" || scalar.value == 0x3000 || scalar == " " {
                 if !previousWasSpace {
                     scalars.append(" ")
@@ -314,10 +371,11 @@ enum OTPExtractor {
             } else {
                 scalars.append(scalar)
                 previousWasSpace = false
+                previousWasNewline = false
             }
         }
 
-        return String(scalars).trimmingCharacters(in: .whitespaces)
+        return String(scalars).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func cleanCode(_ raw: String) -> String {
