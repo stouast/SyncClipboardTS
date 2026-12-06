@@ -23,6 +23,10 @@
 	<key>com.apple.Pasteboard.originating-bundle-id-query</key>
 	<true/>
 
+	<!-- 全局通知监听（BulletinBoard 验证码自动识别） -->
+	<key>com.apple.bulletinboard.observer</key>
+	<true/>
+
 	<!-- 后台常驻断言与内存保护 -->
 	<key>com.apple.runningboard.assertions.frontboard</key>
 	<true/>

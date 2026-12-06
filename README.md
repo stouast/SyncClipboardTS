@@ -41,12 +41,18 @@
    - 只要后台处于存活态，屏幕左下角即显示一颗缓慢呼吸的柔和翠绿圆点（基于 `UIRootSceneWindow` 动态穿透窗口 + GPU CoreAnimation 驱动，**0% CPU 开销，100% 触摸手势穿透，不抢占外接键盘焦点**）。
    - 支持在设置中实时开关、自定义 **X / Y 边距**、圆点直径、呼吸峰值透明度，并支持**跟随 iPad 横竖屏旋转自动定位在视觉左下角**及锁屏自动隐藏；当 WebDAV 连接异常时自动切换为琥珀橙色提示。
 
+9. **全局通知验证码自动识别与上传（`BBObserver`）**：
+   - 基于 `BulletinBoard.framework`（`com.apple.bulletinboard.observer`）在后台常驻监听系统全局通知（完整覆盖由 iPhone 短信转发至 iPad 的系统短信及第三方 App 通知）。
+   - 内置**两阶段双向验证码提取引擎**：强语义关键词门控 + 正/反向多格式提取（4~8 位数字、带空格/短横线如 `123 456` / `123-456`、含数字字母混合码）+ 上下文排错（排除取件码、金额、卡号尾号、日期时间）+ 清洗输出；同时支持自定义正则覆盖与内置规则实时测试器。
+   - 命中后自动静默写入本机剪贴板（自带防回环，不触发二次上传）并立即上传至云端 WebDAV，同时在屏幕顶部弹出轻量提示横幅确认。
+
 ---
 
 ## 权限与兼容性说明
 
 - 为确保在 TrollStore `platform-application` + `no-sandbox` 权限模式下系统分享面板（`ShareSheet` / `CoreImage` / `MobileIcons`）稳定渲染图标而不发生图形上下文崩溃，主程序已补齐 `AGXDeviceUserClient`、`AGXGLContext`、`IOAccel*`、`IOSurfaceRootUserClient` 等 GPU / CoreImage 所需的 **IOKit UserClient 权限白名单**。
 - 已配置 `NSPhotoLibraryAddUsageDescription` 与 `UIViewServiceUsesNSXPCConnection`，支持在系统分享菜单中正常使用「存储图像」及跨进程文件分享扩展。
+- 已配置 `com.apple.bulletinboard.observer`，支持只读旁路监听全局通知以识别验证码；**隐私提示**：短信验证码属于敏感隐私内容，请务必在受信任的 HTTPS 加密连接下使用，切勿在开启「忽略自签名 HTTPS 证书校验」的情况下启用此功能。
 
 ---
 

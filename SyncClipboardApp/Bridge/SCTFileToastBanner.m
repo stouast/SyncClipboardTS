@@ -537,6 +537,11 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
     self.shareButton.frame = CGRectMake(shareX, 11.0, btnSize, btnSize);
 
     CGFloat titleRightLimit = shareX - 10.0;
+    if (self.shareButton.hidden && self.deleteButton.hidden) {
+        titleRightLimit = cardW - 18.0;
+    } else if (self.shareButton.hidden) {
+        titleRightLimit = deleteX - 10.0;
+    }
     self.titleLabel.frame = CGRectMake(18.0, 14.0, MAX(80.0, titleRightLimit - 18.0), 28.0);
     self.iconImageView.frame = CGRectMake(18.0, 52.0, 26.0, 26.0);
     self.subtitleLabel.frame = CGRectMake(54.0, 50.0, MAX(100.0, cardW - 54.0 - 16.0), 28.0);
@@ -567,6 +572,8 @@ static Class SCTGetOrCreateInteractiveBannerWindowClass(void) {
 
         self.onShareBlock = onShare;
         self.onDeleteBlock = onDelete;
+        self.shareButton.hidden = (onShare == nil);
+        self.deleteButton.hidden = (onDelete == nil);
 
         self.titleLabel.text = title.length ? title : @"已接收同步文件";
         self.subtitleLabel.text = subtitle.length ? subtitle : @"";

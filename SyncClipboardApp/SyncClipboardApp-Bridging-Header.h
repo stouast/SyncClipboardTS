@@ -3,3 +3,4 @@
 #import "Bridge/SCTPasteboardMonitor.h"
 #import "Bridge/SCTFileToastBanner.h"
 #import "Bridge/SCTGlobalSharePresenter.h"
+#import "Bridge/SCTBulletinMonitor.h"

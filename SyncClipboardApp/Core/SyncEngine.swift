@@ -34,12 +34,21 @@ final class SyncEngine: ObservableObject {
     @Published private(set) var isUploadingFiles: Bool = false
     @Published private(set) var latestPullRecord: LivePullRecord?
     @Published private(set) var livePullHistory: [LivePullRecord] = []
+    @Published private(set) var bulletinConnectionState: SCTBulletinConnectionState = .stopped
+    @Published private(set) var bulletinStatusDetail: String = "未开启"
+    @Published private(set) var lastCapturedOTPCode: String?
+    @Published private(set) var lastCapturedOTPSource: String?
+    @Published private(set) var lastCapturedOTPTime: TimeInterval?
+    @Published private(set) var totalOTPCapturedCount: Int = 0
 
     private var webDavClient: WebDavClient
     private var pollTask: Task<Void, Never>?
     private var heartbeatTimer: Timer?
     private var isSyncingNow: Bool = false
     private var pullSequenceCounter: Int = 0
+    private var syncGeneration: UInt64 = 0
+    private var recentBulletinIDs: [(id: String, time: TimeInterval)] = []
+    private var recentOTPCodes: [(code: String, time: TimeInterval)] = []
 
     /// 记录最近已同步的 Profile 身份键（"{TYPE}-{HASH}"），严格避免多端乒乓死循环与删除后重复拉取
     private var lastSyncedIdentityKey: String = ""
@@ -130,7 +139,10 @@ final class SyncEngine: ObservableObject {
         // 2. 同步可选静音音频辅助保活开关
         SCTKeepAliveRuntime.shared().setSilentAudioKeepAliveEnabled(config.enableSilentAudioBackup)
 
-        // 3. 更新连接状态标签
+        // 3. 同步全局通知验证码监听通道状态
+        syncBulletinMonitorState()
+
+        // 4. 更新连接状态标签
         if !config.isConfigured {
             status.connectionState = "未配置"
             status.isSyncActive = false
@@ -317,12 +329,21 @@ final class SyncEngine: ObservableObject {
         await uploadGroupFilesProfile(urls: validURLs, force: force)
     }
 
-    private func uploadTextProfile(_ fullText: String, force: Bool) async {
+    private func uploadTextProfile(
+        _ fullText: String,
+        force: Bool,
+        logDirection: String = "↑ 上传",
+        summaryOverride: String? = nil,
+        minimumRetryTimes: Int? = nil
+    ) async {
+        syncGeneration &+= 1
         let textHash = CryptoHelper.sha256UpperHex(fullText)
         let identity = "TEXT-\(textHash)"
         if !force && identity == lastSyncedIdentityKey {
             return
         }
+
+        let effectiveRetry = max(config.retryTimes, minimumRetryTimes ?? 0)
 
         do {
             if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
@@ -342,7 +363,7 @@ final class SyncEngine: ObservableObject {
                 let fileName = "Text_\(formatter.string(from: Date()))_\(textHash.prefix(6)).txt"
                 let textData = Data(fullText.utf8)
 
-                try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+                try await webDavClient.withRetry(retryTimes: effectiveRetry) {
                     try await self.webDavClient.putTransferFile(fileName: fileName, data: textData)
                 }
 
@@ -370,7 +391,7 @@ final class SyncEngine: ObservableObject {
                 )
             }
 
-            try await webDavClient.withRetry(retryTimes: config.retryTimes) {
+            try await webDavClient.withRetry(retryTimes: effectiveRetry) {
                 try await self.webDavClient.putProfileDto(dto)
             }
             lastSyncedIdentityKey = identity
@@ -379,13 +400,13 @@ final class SyncEngine: ObservableObject {
                 HistoryStore.shared.addTextRecord(
                     text: fullText,
                     hash: textHash,
-                    direction: "↑ 上传",
+                    direction: logDirection,
                     maxCount: config.clampedMaxHistoryCount
                 )
             }
 
-            let snippet = Self.makeSummary(fromText: fullText)
-            markSyncSuccess(direction: "↑ 上传", summary: snippet, hash: textHash, isUpload: true)
+            let snippet = summaryOverride ?? Self.makeSummary(fromText: fullText)
+            markSyncSuccess(direction: logDirection, summary: snippet, hash: textHash, isUpload: true)
         } catch {
             markSyncError("上传文本失败：\(error.localizedDescription)")
         }
@@ -397,6 +418,7 @@ final class SyncEngine: ObservableObject {
         fileExtension: String = "png",
         force: Bool
     ) async {
+        syncGeneration &+= 1
         let contentHash = CryptoHelper.sha256UpperHex(imageData)
         let cleanExt = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
         let finalExt = cleanExt.isEmpty ? "png" : cleanExt
@@ -469,6 +491,7 @@ final class SyncEngine: ObservableObject {
     }
 
     private func uploadSingleFileProfile(fileURL: URL, force: Bool) async {
+        syncGeneration &+= 1
         let fm = FileManager.default
         let fileName = ZipArchiveHelper.sanitizedFileName(fileURL.lastPathComponent, fallback: "file")
         let attrs = try? fm.attributesOfItem(atPath: fileURL.path)
@@ -543,6 +566,7 @@ final class SyncEngine: ObservableObject {
     }
 
     private func uploadGroupFilesProfile(urls: [URL], force: Bool) async {
+        syncGeneration &+= 1
         let fm = FileManager.default
         let workDir = SharedContainer.tempTransferDirURL.appendingPathComponent("zip_\(UUID().uuidString)", isDirectory: true)
         defer {
@@ -660,6 +684,7 @@ final class SyncEngine: ObservableObject {
         if isSyncingNow { return }
         isSyncingNow = true
         isPullingNow = true
+        let pullGen = syncGeneration
         defer {
             isSyncingNow = false
             isPullingNow = false
@@ -667,6 +692,9 @@ final class SyncEngine: ObservableObject {
 
         do {
             let dto = try await webDavClient.getProfileDto()
+            if syncGeneration != pullGen {
+                return
+            }
             // 空剪贴板忽略
             if dto.type == .text && dto.text.isEmpty && !dto.hasData {
                 recoverConnectionStateIfNeeded(reloadWidget: false)
@@ -1472,6 +1500,7 @@ final class SyncEngine: ObservableObject {
     }
 
     private func reuploadGroupArchiveRecord(_ record: ClipboardHistoryRecord, zipURL: URL) async {
+        syncGeneration &+= 1
         let zipName = record.fileName ?? zipURL.lastPathComponent
         do {
             try await cleanupPreviousRemoteFilesIfNeeded()
@@ -1501,6 +1530,143 @@ final class SyncEngine: ObservableObject {
             markSyncSuccess(direction: "↑ 上传", summary: "[文件组] 重传 \(zipName)", hash: record.hash, isUpload: true)
         } catch {
             markSyncError("重传文件组失败：\(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 全局通知监听 & 验证码自动识别上传
+
+    func reconnectBulletinMonitor() {
+        guard config.autoUploadOTP else { return }
+        SCTBulletinMonitor.shared().reconnectIfNeeded()
+    }
+
+    private func syncBulletinMonitorState() {
+        if config.autoUploadOTP {
+            SCTBulletinMonitor.shared().startMonitoring(
+                bulletinHandler: { [weak self] payload in
+                    Task { @MainActor in
+                        await self?.handleIncomingBulletin(payload)
+                    }
+                },
+                stateHandler: { [weak self] state, detail in
+                    Task { @MainActor in
+                        guard let self = self else { return }
+                        self.bulletinConnectionState = state
+                        if let detail = detail, !detail.isEmpty {
+                            self.bulletinStatusDetail = detail
+                        } else {
+                            switch state {
+                            case .connected:
+                                self.bulletinStatusDetail = "已连接系统通知流"
+                            case .connecting:
+                                self.bulletinStatusDetail = "正在连接通知服务…"
+                            case .unavailable:
+                                self.bulletinStatusDetail = "通知通道不可用"
+                            case .stopped:
+                                self.bulletinStatusDetail = "未开启"
+                            @unknown default:
+                                self.bulletinStatusDetail = "未知状态"
+                            }
+                        }
+                    }
+                }
+            )
+        } else {
+            SCTBulletinMonitor.shared().stopMonitoring()
+            bulletinConnectionState = .stopped
+            bulletinStatusDetail = "未开启"
+        }
+    }
+
+    private func handleIncomingBulletin(_ payload: SCTBulletinPayload) async {
+        guard config.autoUploadOTP else { return }
+
+        let now = Date().timeIntervalSince1970
+        recentBulletinIDs.removeAll { now - $0.time > 120.0 }
+
+        if !payload.bulletinID.isEmpty {
+            if recentBulletinIDs.contains(where: { $0.id == payload.bulletinID }) {
+                return
+            }
+            recentBulletinIDs.append((id: payload.bulletinID, time: now))
+        }
+
+        let result = OTPExtractor.extract(
+            title: payload.title,
+            subtitle: payload.subtitle,
+            message: payload.message,
+            bundleID: payload.sectionID,
+            config: config
+        )
+
+        guard let code = result.code, !code.isEmpty else { return }
+
+        recentOTPCodes.removeAll { now - $0.time > 60.0 }
+        if recentOTPCodes.contains(where: { $0.code == code }) {
+            return
+        }
+        recentOTPCodes.append((code: code, time: now))
+
+        let sourceName = Self.displayName(forBundleID: payload.sectionID)
+        lastCapturedOTPCode = code
+        lastCapturedOTPSource = sourceName
+        lastCapturedOTPTime = now
+        totalOTPCapturedCount += 1
+
+        if config.otpWriteLocalPasteboard {
+            _ = SCTPasteboardMonitor.shared().writeTextSilently(code)
+        }
+
+        if config.isConfigured && config.syncEnabled {
+            await uploadTextProfile(
+                code,
+                force: true,
+                logDirection: "↑ 验证码",
+                summaryOverride: "[验证码] \(code) · \(sourceName)",
+                minimumRetryTimes: 2
+            )
+        } else {
+            appendLog(direction: "↑ 验证码", summary: "[验证码] \(code) · \(sourceName)（已写入本机，未启用云端同步）")
+            persistStatus(reloadWidget: false)
+        }
+
+        if config.otpShowTopBanner {
+            SCTFileToastBanner.shared().show(
+                title: "已自动同步验证码",
+                subtitle: "\(code) · 来自 \(sourceName)",
+                symbolName: "key.fill",
+                durationSeconds: 3.0,
+                onShare: nil,
+                onDelete: nil
+            )
+        }
+    }
+
+    private static func displayName(forBundleID bundleID: String) -> String {
+        let lower = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "":
+            return "系统通知"
+        case "com.apple.mobilesms", "com.apple.messages":
+            return "信息"
+        case "com.apple.mobilemail":
+            return "邮件"
+        case "com.tencent.xin":
+            return "微信"
+        case "com.tencent.mqq":
+            return "QQ"
+        case "com.google.gmail":
+            return "Gmail"
+        case "com.microsoft.office.outlook":
+            return "Outlook"
+        case "com.alipay.iphoneclient":
+            return "支付宝"
+        case "com.taobao.taobao4iphone":
+            return "淘宝"
+        case "com.jd.jdmall":
+            return "京东"
+        default:
+            return bundleID
         }
     }
 

@@ -1,5 +1,22 @@
 import Foundation
 
+enum OTPNotificationFilterMode: String, Codable, CaseIterable, Equatable {
+    case all = "all"
+    case messagesAndMail = "messagesAndMail"
+    case customBlacklist = "customBlacklist"
+
+    var displayName: String {
+        switch self {
+        case .all:
+            return "全部通知"
+        case .messagesAndMail:
+            return "仅信息与邮件"
+        case .customBlacklist:
+            return "排除指定应用"
+        }
+    }
+}
+
 struct SyncConfig: Codable, Equatable {
     // WebDAV 连接配置
     var webDavURL: String = ""
@@ -50,6 +67,16 @@ struct SyncConfig: Codable, Equatable {
     var indicatorMaxOpacity: Double = 0.85
     var indicatorHideWhenLocked: Bool = true
 
+    // 全局通知验证码自动识别与上传配置
+    var autoUploadOTP: Bool = false
+    var otpWriteLocalPasteboard: Bool = true
+    var otpShowTopBanner: Bool = true
+    var otpExcludePickupCodes: Bool = true
+    var otpFilterMode: OTPNotificationFilterMode = .all
+    var otpExcludedBundleIDs: String = ""
+    var otpCustomRegex: String = ""
+    var otpCustomRegexOverrideBuiltin: Bool = false
+
     init() {}
 
     init(from decoder: Decoder) throws {
@@ -99,6 +126,15 @@ struct SyncConfig: Codable, Equatable {
         indicatorSize = try c.decodeIfPresent(Double.self, forKey: .indicatorSize) ?? defaults.indicatorSize
         indicatorMaxOpacity = try c.decodeIfPresent(Double.self, forKey: .indicatorMaxOpacity) ?? defaults.indicatorMaxOpacity
         indicatorHideWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .indicatorHideWhenLocked) ?? defaults.indicatorHideWhenLocked
+
+        autoUploadOTP = try c.decodeIfPresent(Bool.self, forKey: .autoUploadOTP) ?? defaults.autoUploadOTP
+        otpWriteLocalPasteboard = try c.decodeIfPresent(Bool.self, forKey: .otpWriteLocalPasteboard) ?? defaults.otpWriteLocalPasteboard
+        otpShowTopBanner = try c.decodeIfPresent(Bool.self, forKey: .otpShowTopBanner) ?? defaults.otpShowTopBanner
+        otpExcludePickupCodes = try c.decodeIfPresent(Bool.self, forKey: .otpExcludePickupCodes) ?? defaults.otpExcludePickupCodes
+        otpFilterMode = try c.decodeIfPresent(OTPNotificationFilterMode.self, forKey: .otpFilterMode) ?? defaults.otpFilterMode
+        otpExcludedBundleIDs = try c.decodeIfPresent(String.self, forKey: .otpExcludedBundleIDs) ?? defaults.otpExcludedBundleIDs
+        otpCustomRegex = try c.decodeIfPresent(String.self, forKey: .otpCustomRegex) ?? defaults.otpCustomRegex
+        otpCustomRegexOverrideBuiltin = try c.decodeIfPresent(Bool.self, forKey: .otpCustomRegexOverrideBuiltin) ?? defaults.otpCustomRegexOverrideBuiltin
     }
 
     var clampedMaxHistoryCount: Int {

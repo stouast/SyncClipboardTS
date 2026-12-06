@@ -10,6 +10,9 @@ struct MainDashboardView: View {
     @State private var toastBanner: String?
     @State private var showPassword: Bool = false
     @State private var showFileImporter: Bool = false
+    @State private var otpTestInput: String = ""
+    @State private var showOTPAdvancedRegex: Bool = false
+    @State private var showOTPTester: Bool = false
 
     var body: some View {
         TabView {
@@ -61,6 +64,7 @@ struct MainDashboardView: View {
 
                             VStack(spacing: 20) {
                                 webDavConfigCard
+                                otpAutoUploadCard
                                 syncBehaviorCard
                                 recentLogsCard
                             }
@@ -77,6 +81,7 @@ struct MainDashboardView: View {
                             livePullMonitorCard
                             quickActionsCard
                             webDavConfigCard
+                            otpAutoUploadCard
                             indicatorTuningCard
                             syncBehaviorCard
                             recentLogsCard
@@ -524,6 +529,251 @@ struct MainDashboardView: View {
         }
     }
 
+    // MARK: - 4.5 验证码自动识别与上传卡片
+
+    private var otpAutoUploadCard: some View {
+        SectionCard(title: "验证码自动识别与上传", icon: "key.viewfinder") {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(otpConnectionColor)
+                        .frame(width: 9, height: 9)
+                    Text(engine.bulletinStatusDetail)
+                        .font(.subheadline.weight(.medium))
+                    Spacer()
+                    if engine.totalOTPCapturedCount > 0 {
+                        Text("已捕获 \(engine.totalOTPCapturedCount) 次")
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.teal.opacity(0.14))
+                            .foregroundColor(.teal)
+                            .cornerRadius(6)
+                    } else if draftConfig.autoUploadOTP && engine.bulletinConnectionState == .unavailable {
+                        Button("重试连接") {
+                            engine.reconnectBulletinMonitor()
+                        }
+                        .font(.caption.weight(.medium))
+                    }
+                }
+
+                if let lastCode = engine.lastCapturedOTPCode,
+                   let lastTime = engine.lastCapturedOTPTime {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.seal.fill")
+                            .foregroundColor(.teal)
+                        Text("最近识别：\(lastCode)")
+                            .font(.footnote.bold().monospaced())
+                        if let src = engine.lastCapturedOTPSource, !src.isEmpty {
+                            Text("· \(src)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Text(Self.formatTime(lastTime))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(10)
+                    .background(Color.teal.opacity(0.08))
+                    .cornerRadius(8)
+                }
+
+                Toggle("监听系统通知自动提取并上传验证码", isOn: liveConfigBinding(\.autoUploadOTP))
+                    .font(.subheadline.weight(.medium))
+
+                // 隐私与 HTTPS 安全提醒
+                let isUnsafeSSLActive = draftConfig.autoUploadOTP && draftConfig.allowInsecureSSL
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: isUnsafeSSLActive ? "exclamationmark.triangle.fill" : "lock.shield")
+                        .font(.subheadline)
+                        .foregroundColor(isUnsafeSSLActive ? .orange : .secondary)
+                        .padding(.top, 1)
+                    Text(
+                        isUnsafeSSLActive
+                            ? "安全警告：当前已同时开启「忽略自签名 HTTPS 证书校验」，短信验证码属于高度敏感的隐私内容，存在被中间人截获的风险！强烈建议关闭忽略证书校验后再使用。"
+                            : "隐私提醒：短信验证码属于敏感隐私内容，请务必在可信 HTTPS 环境下使用，最好不要在打开「忽略自签名 HTTPS 证书校验」的情况下开启此功能。"
+                    )
+                    .font(.caption)
+                    .foregroundColor(isUnsafeSSLActive ? .orange : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(isUnsafeSSLActive ? Color.orange.opacity(0.12) : Color(UIColor.secondarySystemBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(isUnsafeSSLActive ? Color.orange.opacity(0.55) : Color.clear, lineWidth: 1)
+                )
+                .cornerRadius(8)
+
+                Divider()
+
+                Toggle("识别后同时静默写入本机剪贴板", isOn: liveConfigBinding(\.otpWriteLocalPasteboard))
+                Toggle("同步成功后弹出顶部轻提示横幅", isOn: liveConfigBinding(\.otpShowTopBanner))
+                Toggle("自动排除快递取件码 / 提货码 / 核销码", isOn: liveConfigBinding(\.otpExcludePickupCodes))
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("通知来源过滤范围")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("通知来源过滤范围", selection: liveConfigBinding(\.otpFilterMode)) {
+                        ForEach(OTPNotificationFilterMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    if draftConfig.otpFilterMode == .customBlacklist {
+                        VStack(alignment: .leading, spacing: 4) {
+                            TextField(
+                                "输入要屏蔽的 Bundle ID（逗号分隔，如 com.tencent.xin, com.taobao.taobao4iphone）",
+                                text: liveConfigBinding(\.otpExcludedBundleIDs)
+                            )
+                            .font(.caption.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                            .padding(10)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .cornerRadius(8)
+                            Text("提示：留空则不屏蔽任何应用；多个 Bundle ID 可用英文/中文逗号或换行分隔。")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                Divider()
+
+                DisclosureGroup("自定义正则规则（高级可选）", isExpanded: $showOTPAdvancedRegex) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField(
+                            "可选自定义正则，支持 (?<code>...) 命名捕获组",
+                            text: liveConfigBinding(\.otpCustomRegex)
+                        )
+                        .font(.caption.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .padding(10)
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .cornerRadius(8)
+
+                        let regexError = OTPExtractor.validateCustomRegex(draftConfig.otpCustomRegex)
+                        if !draftConfig.otpCustomRegex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: regexError == nil ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                                    .foregroundColor(regexError == nil ? .green : .red)
+                                Text(regexError == nil ? "自定义正则语法有效" : "正则语法错误：\(regexError!)")
+                                    .font(.caption)
+                                    .foregroundColor(regexError == nil ? .green : .red)
+                            }
+                        }
+
+                        Toggle("仅使用自定义正则（关闭内置双向引擎）", isOn: liveConfigBinding(\.otpCustomRegexOverrideBuiltin))
+                            .font(.subheadline)
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.subheadline.weight(.medium))
+
+                DisclosureGroup("内置规则实时测试器", isExpanded: $showOTPTester) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                otpPresetChip("中文短信") {
+                                    otpTestInput = "【淘宝】您的验证码是8520，5分钟内有效，请勿泄露给他人。"
+                                }
+                                otpPresetChip("英文反向") {
+                                    otpTestInput = "849201 is your Instagram code. Don't share it."
+                                }
+                                otpPresetChip("带横线/空格") {
+                                    otpTestInput = "Your Google verification code is G-123 456"
+                                }
+                                otpPresetChip("取件码排错") {
+                                    otpTestInput = "【顺丰速运】取件码：884210，请前往丰巢柜领取。"
+                                }
+                            }
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            if otpTestInput.isEmpty {
+                                Text("粘贴任意短信或通知全文，实时查看提取结果与过滤原因…")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 10)
+                            }
+                            TextEditor(text: $otpTestInput)
+                                .font(.caption)
+                                .frame(minHeight: 74, maxHeight: 110)
+                                .padding(4)
+                                .opacity(otpTestInput.isEmpty ? 0.85 : 1.0)
+                        }
+                        .background(Color(UIColor.secondarySystemBackground))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+                        )
+                        .cornerRadius(8)
+
+                        if !otpTestInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            let eval = OTPExtractor.extractFromRawText(otpTestInput, config: draftConfig)
+                            HStack(spacing: 8) {
+                                Image(systemName: eval.isMatched ? "checkmark.circle.fill" : "minus.circle.fill")
+                                    .foregroundColor(eval.isMatched ? .green : .orange)
+                                if let matchedCode = eval.code {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("提取成功：\(matchedCode)")
+                                            .font(.subheadline.bold().monospaced())
+                                            .foregroundColor(.green)
+                                        if let ruleName = eval.matchedRuleName {
+                                            Text("命中规则：\(ruleName)")
+                                                .font(.caption2)
+                                                .foregroundColor(.secondary)
+                                        }
+                                    }
+                                } else {
+                                    Text("未触发上传：\(eval.rejectionReason ?? "未匹配")")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background((eval.isMatched ? Color.green : Color.orange).opacity(0.10))
+                            .cornerRadius(8)
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.subheadline.weight(.medium))
+            }
+        }
+    }
+
+    private func otpPresetChip(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.accentColor.opacity(0.12))
+                .foregroundColor(.accentColor)
+                .cornerRadius(12)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var otpConnectionColor: Color {
+        switch engine.bulletinConnectionState {
+        case .connected: return .green
+        case .connecting: return .blue
+        case .unavailable: return .red
+        case .stopped: return .gray
+        @unknown default: return .gray
+        }
+    }
+
     // MARK: - 5. 同步策略与保活进阶设置
 
     private var syncBehaviorCard: some View {
@@ -804,6 +1054,7 @@ struct MainDashboardView: View {
     }
 
     private func logColor(for direction: String) -> Color {
+        if direction.contains("验证码") { return .teal }
         if direction.contains("上传") { return .green }
         if direction.contains("下载") { return .blue }
         if direction.contains("错误") { return .orange }
