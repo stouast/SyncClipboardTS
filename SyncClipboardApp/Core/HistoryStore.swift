@@ -66,13 +66,27 @@ final class HistoryStore: ObservableObject {
 
     @Published private(set) var records: [ClipboardHistoryRecord] = []
     @Published private(set) var totalStorageBytes: Int64 = 0
+    @Published private(set) var isHistoryEnabled: Bool
+    @Published private(set) var maxHistoryCount: Int
 
     private let fm = FileManager.default
 
     private init() {
+        let cfg = SyncConfig.load()
+        self.isHistoryEnabled = cfg.enableHistory
+        self.maxHistoryCount = cfg.clampedMaxHistoryCount
         loadFromDisk()
         reconcileOrphanFiles()
         recalculateStorageBytes()
+    }
+
+    func syncHistorySettings(enabled: Bool, maxCount: Int) {
+        if isHistoryEnabled != enabled {
+            isHistoryEnabled = enabled
+        }
+        if maxHistoryCount != maxCount {
+            maxHistoryCount = maxCount
+        }
     }
 
     // MARK: - 写入历史记录（文本 / 图片 / 单文件 / 文件组）

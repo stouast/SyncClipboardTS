@@ -2,21 +2,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct MainDashboardView: View {
-    @EnvironmentObject private var engine: SyncEngine
-    @EnvironmentObject private var historyStore: HistoryStore
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
-    @State private var draftConfig: SyncConfig = SyncConfig.load()
-    @State private var toastBanner: String?
-    @State private var showPassword: Bool = false
-    @State private var showFileImporter: Bool = false
-    @State private var otpTestInput: String = ""
-    @State private var showOTPAdvancedRegex: Bool = false
-    @State private var showOTPTester: Bool = false
-
     var body: some View {
         TabView {
-            dashboardTab
+            DashboardTabView()
                 .tabItem {
                     Label("同步", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                 }
@@ -26,28 +14,25 @@ struct MainDashboardView: View {
                     Label("历史", systemImage: "clock.arrow.circlepath")
                 }
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard !urls.isEmpty else { return }
-                Task {
-                    await engine.uploadSelectedFiles(urls)
-                    showToast("已完成文件发送处理")
-                }
-            case .failure(let err):
-                showToast("选择文件失败：\(err.localizedDescription)")
-            }
-        }
-        .onAppear {
-            draftConfig = engine.config
-        }
     }
+}
 
-    private var dashboardTab: some View {
+private struct DashboardTabView: View {
+    @EnvironmentObject private var engine: SyncEngine
+    @EnvironmentObject private var historyStore: HistoryStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    @State private var draftConfig: SyncConfig = SyncConfig.load()
+    @State private var toastBanner: String?
+    @State private var toastToken: Int = 0
+    @State private var toastDismissTask: Task<Void, Never>?
+    @State private var showPassword: Bool = false
+    @State private var showFileImporter: Bool = false
+    @State private var otpTestInput: String = ""
+    @State private var showOTPAdvancedRegex: Bool = false
+    @State private var showOTPTester: Bool = false
+
+    var body: some View {
         NavigationView {
             Group {
                 if horizontalSizeClass == .regular {
@@ -104,19 +89,42 @@ struct MainDashboardView: View {
                 }
             }
             .overlay(alignment: .top) {
-                if let banner = toastBanner {
-                    Text(banner)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .background(Capsule().fill(Color.black.opacity(0.82)))
-                        .padding(.top, 12)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                Group {
+                    if let banner = toastBanner {
+                        Text(banner)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(Color.black.opacity(0.82)))
+                            .padding(.top, 12)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .allowsHitTesting(false)
+                .animation(.easeInOut(duration: 0.2), value: toastToken)
             }
         }
         .navigationViewStyle(.stack)
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard !urls.isEmpty else { return }
+                Task {
+                    await engine.uploadSelectedFiles(urls)
+                    showToast("已完成文件发送处理")
+                }
+            case .failure(let err):
+                showToast("选择文件失败：\(err.localizedDescription)")
+            }
+        }
+        .onAppear {
+            draftConfig = engine.config
+        }
     }
 
     // MARK: - 1. 运行状态总览卡片
@@ -1083,15 +1091,15 @@ struct MainDashboardView: View {
     }
 
     private func showToast(_ message: String) {
-        withAnimation(.spring()) {
-            toastBanner = message
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
-            withAnimation(.easeOut) {
-                if toastBanner == message {
-                    toastBanner = nil
-                }
-            }
+        toastDismissTask?.cancel()
+        toastToken &+= 1
+        let activeToken = toastToken
+        toastBanner = message
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled, toastToken == activeToken else { return }
+            toastToken &+= 1
+            toastBanner = nil
         }
     }
 

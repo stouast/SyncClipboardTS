@@ -149,7 +149,13 @@ final class SyncEngine: ObservableObject {
         // 3. 同步全局通知验证码监听通道状态
         syncBulletinMonitorState()
 
-        // 4. 更新连接状态标签
+        // 4. 同步历史配置镜像（供历史页独立订阅，避免与高频轮询耦合）
+        HistoryStore.shared.syncHistorySettings(
+            enabled: config.enableHistory,
+            maxCount: config.clampedMaxHistoryCount
+        )
+
+        // 5. 更新连接状态标签
         if !config.isConfigured {
             status.connectionState = "未配置"
             status.isSyncActive = false
@@ -223,11 +229,19 @@ final class SyncEngine: ObservableObject {
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
-                self.status.pid = getpid()
-                self.status.lastHeartbeat = Date().timeIntervalSince1970
-                self.persistStatus(reloadWidget: false)
+                // 仅构造本地值副本写入磁盘供小组件探测，不修改 @Published status 避免每 5 秒触发全界面重绘
+                var snapshot = self.status
+                snapshot.pid = getpid()
+                snapshot.lastHeartbeat = Date().timeIntervalSince1970
+                snapshot.save()
             }
         }
+    }
+
+    func enableHistoryFromUI() {
+        var updated = config
+        updated.enableHistory = true
+        updateConfig(updated)
     }
 
     private func registerDarwinListeners() {
@@ -371,18 +385,19 @@ final class SyncEngine: ObservableObject {
         await uploadGroupFilesProfile(urls: validURLs, force: force)
     }
 
+    @discardableResult
     private func uploadTextProfile(
         _ fullText: String,
         force: Bool,
         logDirection: String = "↑ 上传",
         summaryOverride: String? = nil,
         minimumRetryTimes: Int? = nil
-    ) async {
+    ) async -> Bool {
         syncGeneration &+= 1
         let textHash = CryptoHelper.sha256UpperHex(fullText)
         let identity = "TEXT-\(textHash)"
         if !force && identity == lastSyncedIdentityKey {
-            return
+            return true
         }
 
         let effectiveRetry = max(config.retryTimes, minimumRetryTimes ?? 0)
@@ -390,7 +405,7 @@ final class SyncEngine: ObservableObject {
         do {
             if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
                 lastSyncedIdentityKey = identity
-                return
+                return true
             }
 
             try await cleanupPreviousRemoteFilesIfNeeded()
@@ -449,17 +464,20 @@ final class SyncEngine: ObservableObject {
 
             let snippet = summaryOverride ?? Self.makeSummary(fromText: fullText)
             markSyncSuccess(direction: logDirection, summary: snippet, hash: textHash, isUpload: true)
+            return true
         } catch {
             markSyncError("上传文本失败：\(error.localizedDescription)")
+            return false
         }
     }
 
+    @discardableResult
     private func uploadImageProfile(
         _ imageData: Data,
         preferredFileName: String? = nil,
         fileExtension: String = "png",
         force: Bool
-    ) async {
+    ) async -> Bool {
         syncGeneration &+= 1
         let contentHash = CryptoHelper.sha256UpperHex(imageData)
         let cleanExt = fileExtension.trimmingCharacters(in: CharacterSet(charactersIn: ". ")).lowercased()
@@ -475,13 +493,13 @@ final class SyncEngine: ObservableObject {
         let identity = "IMAGE-\(profileHash)"
 
         if !force && identity == lastSyncedIdentityKey {
-            return
+            return true
         }
 
         do {
             if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
                 lastSyncedIdentityKey = identity
-                return
+                return true
             }
 
             try await cleanupPreviousRemoteFilesIfNeeded()
@@ -527,12 +545,15 @@ final class SyncEngine: ObservableObject {
 
             let sizeStr = CryptoHelper.formatByteSize(Int64(imageData.count))
             markSyncSuccess(direction: "↑ 上传", summary: "[图片] \(fileName) (\(sizeStr))", hash: profileHash, isUpload: true)
+            return true
         } catch {
             markSyncError("上传图片失败：\(error.localizedDescription)")
+            return false
         }
     }
 
-    private func uploadSingleFileProfile(fileURL: URL, force: Bool) async {
+    @discardableResult
+    private func uploadSingleFileProfile(fileURL: URL, force: Bool) async -> Bool {
         syncGeneration &+= 1
         let fm = FileManager.default
         let fileName = ZipArchiveHelper.sanitizedFileName(fileURL.lastPathComponent, fallback: "file")
@@ -545,7 +566,7 @@ final class SyncEngine: ObservableObject {
             if force {
                 markSyncError(msg)
             }
-            return
+            return false
         }
 
         do {
@@ -556,12 +577,12 @@ final class SyncEngine: ObservableObject {
             let identity = "\(targetType.rawValue.uppercased())-\(profileHash)"
 
             if !force && identity == lastSyncedIdentityKey {
-                return
+                return true
             }
 
             if !force, let remote = try? await webDavClient.getProfileDto(), remote.identityKey == identity {
                 lastSyncedIdentityKey = identity
-                return
+                return true
             }
 
             try await cleanupPreviousRemoteFilesIfNeeded()
@@ -602,8 +623,10 @@ final class SyncEngine: ObservableObject {
             let sizeStr = CryptoHelper.formatByteSize(fileSize)
             let label = isImageExt ? "[图片]" : "[文件]"
             markSyncSuccess(direction: "↑ 上传", summary: "\(label) \(fileName) (\(sizeStr))", hash: profileHash, isUpload: true)
+            return true
         } catch {
             markSyncError("上传文件 \(fileName) 失败：\(error.localizedDescription)")
+            return false
         }
     }
 
@@ -1293,8 +1316,23 @@ final class SyncEngine: ObservableObject {
 
         let staged = prepareShareItems(items)
 
-        if UIApplication.shared.applicationState == .active, canFindForegroundPresenter() {
-            presentActivityController(items: staged.items, cleanupDirs: staged.cleanupDirs)
+        if UIApplication.shared.applicationState == .active {
+            if canFindForegroundPresenter() {
+                presentActivityController(items: staged.items, cleanupDirs: staged.cleanupDirs)
+            } else {
+                // 前台场景若刚好处于上个弹窗 dismiss 过渡中，短暂等待后重试前台弹出，绝不误切到后台悬浮窗
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    guard let self = self else { return }
+                    if UIApplication.shared.applicationState == .active,
+                       self.topMostPresenterViewController() != nil {
+                        self.presentActivityController(items: staged.items, cleanupDirs: staged.cleanupDirs)
+                    } else {
+                        self.cleanupShareStagingDirs(staged.cleanupDirs)
+                        self.appendLog(direction: "• 系统", summary: "当前窗口正忙，已取消本次分享弹窗")
+                    }
+                }
+            }
             return
         }
 
@@ -1343,13 +1381,21 @@ final class SyncEngine: ObservableObject {
         guard let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
             return nil
         }
-        let keyWin = activeScene.windows.first { $0.isKeyWindow && !$0.isHidden }
-            ?? activeScene.windows.first { !$0.isHidden }
+        let normalWindows = activeScene.windows.filter {
+            $0.windowLevel == .normal && !$0.isHidden && $0.rootViewController != nil
+        }
+        let keyWin = normalWindows.first { $0.isKeyWindow } ?? normalWindows.first
         guard var top = keyWin?.rootViewController else { return nil }
-        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+        if top.isBeingDismissed {
+            return nil
+        }
+        while let presented = top.presentedViewController {
+            if presented.isBeingDismissed {
+                return nil
+            }
             top = presented
         }
-        guard top.view.window != nil, !top.isBeingDismissed else {
+        guard top.view.window != nil else {
             return nil
         }
         return top
@@ -1484,64 +1530,82 @@ final class SyncEngine: ObservableObject {
         }
     }
 
-    func shareHistoryRecord(_ record: ClipboardHistoryRecord) {
+    @discardableResult
+    func shareHistoryRecord(_ record: ClipboardHistoryRecord) -> (ok: Bool, message: String?) {
         switch record.type {
         case .text:
             let full = HistoryStore.shared.readFullText(for: record)
             requestShareItems([full])
+            return (true, nil)
         case .image:
             if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) {
                 requestShareItems([url])
+                return (true, nil)
             } else {
-                markSyncError("历史图片文件已不存在")
+                let msg = "历史图片文件已不存在"
+                markSyncError(msg)
+                return (false, msg)
             }
         case .file, .group:
             if let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) {
                 requestShareItems([url])
+                return (true, nil)
             } else {
-                markSyncError("历史文件已不存在")
+                let msg = "历史文件已不存在"
+                markSyncError(msg)
+                return (false, msg)
             }
         }
     }
 
-    func reuploadHistoryRecord(_ record: ClipboardHistoryRecord) async {
+    @discardableResult
+    func reuploadHistoryRecord(_ record: ClipboardHistoryRecord) async -> (ok: Bool, message: String) {
         guard config.isConfigured else {
-            markSyncError("请先配置 WebDAV 地址")
-            return
+            let msg = "请先配置 WebDAV 地址"
+            markSyncError(msg)
+            return (false, msg)
         }
         switch record.type {
         case .text:
             let full = HistoryStore.shared.readFullText(for: record)
-            await uploadTextProfile(full, force: true)
+            let ok = await uploadTextProfile(full, force: true)
+            return ok ? (true, "已重新上传到云端") : (false, status.lastErrorMessage ?? "重传失败")
         case .image:
             guard let url = record.localFileURL,
                   let data = try? Data(contentsOf: url) else {
-                markSyncError("历史图片文件已丢失，无法重传")
-                return
+                let msg = "历史图片文件已丢失，无法重传"
+                markSyncError(msg)
+                return (false, msg)
             }
             let ext = url.pathExtension.isEmpty ? "png" : url.pathExtension.lowercased()
-            await uploadImageProfile(
+            let ok = await uploadImageProfile(
                 data,
                 preferredFileName: record.fileName ?? url.lastPathComponent,
                 fileExtension: ext,
                 force: true
             )
+            return ok ? (true, "已重新上传到云端") : (false, status.lastErrorMessage ?? "重传失败")
         case .file:
             guard let url = record.localFileURL, FileManager.default.fileExists(atPath: url.path) else {
-                markSyncError("历史文件已丢失，无法重传")
-                return
+                let msg = "历史文件已丢失，无法重传"
+                markSyncError(msg)
+                return (false, msg)
             }
-            await uploadSingleFileProfile(fileURL: url, force: true)
+            let ok = await uploadSingleFileProfile(fileURL: url, force: true)
+            return ok ? (true, "已重新上传到云端") : (false, status.lastErrorMessage ?? "重传失败")
         case .group:
             guard let zipURL = record.localFileURL, FileManager.default.fileExists(atPath: zipURL.path) else {
-                markSyncError("历史文件组归档已丢失，无法重传")
-                return
+                let msg = "历史文件组归档已丢失，无法重传"
+                markSyncError(msg)
+                return (false, msg)
             }
-            await reuploadGroupArchiveRecord(record, zipURL: zipURL)
+            let ok = await reuploadGroupArchiveRecord(record, zipURL: zipURL)
+            return ok ? (true, "已重新上传到云端") : (false, status.lastErrorMessage ?? "重传失败")
         }
     }
 
-    private func reuploadGroupArchiveRecord(_ record: ClipboardHistoryRecord, zipURL: URL) async {
+    @discardableResult
+    private func reuploadGroupArchiveRecord(_ record: ClipboardHistoryRecord, zipURL: URL) async -> Bool {
         syncGeneration &+= 1
         let zipName = record.fileName ?? zipURL.lastPathComponent
         do {
@@ -1570,8 +1634,10 @@ final class SyncEngine: ObservableObject {
             }
             lastSyncedIdentityKey = record.identityKey
             markSyncSuccess(direction: "↑ 上传", summary: "[文件组] 重传 \(zipName)", hash: record.hash, isUpload: true)
+            return true
         } catch {
             markSyncError("重传文件组失败：\(error.localizedDescription)")
+            return false
         }
     }
 
